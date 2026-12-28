@@ -1,0 +1,3 @@
+Upstream: 40e3a858e9826f33e07333078a391c1936bbc8cd
+rustc 1.101.0 (4fe83d837 2026-12-22)
+Linux x86_64, Debian 13, headless CPU. Dev profile, no debug symbols. Rust dependencies locked. git apply --check PASSED; upstream working tree clean.

@@ -1,0 +1,1 @@
+MCP stdio initialize, tool list (8), brush, commit, inline native PNG, layered .ink: PASS

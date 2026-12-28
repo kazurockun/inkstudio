@@ -1,0 +1,6 @@
+smoke.jsonl : 9 commands, CLI exit=0, same pixels as included test.png
+mug-cat.jsonl : 102 commands, CLI exit=0, same pixels as included Mug-Cat.png
+night-train.jsonl : 717 commands, CLI exit=0, same pixels as included 03-night-train.png
+MCP stdio initialize, tool list (8), brush, commit, inline native PNG, layered .ink: PASS
+Packaged binary: independent QA passed 8/8
+512x320; layers=["05 SNOW", "04 LAST TRAIN", "03 VIADUCT", "02 RIDGES", "01 SKY", "Layer 1", "Background"]; differing RGBA pixels=0/163840
