@@ -47,6 +47,10 @@ MCP: point a local stdio MCP client at
 
 ## Examples
 
+| Cup cat (64 strokes) | Night train in snowy mountains (484 strokes) |
+| :---: | :---: |
+| ![Cup cat drawn stroke by stroke](examples/Mug-Cat.png) | ![Night train in snowy mountains](examples/03-night-train.png) |
+
 - `tools/ink-pen/examples/Mug-Cat.png` / `.ink` — cup cat, 64 strokes
   (`sample/mug-cat.jsonl`).
 - `tools/ink-pen/examples/03-night-train.png` / `night-train.ink` — night

@@ -1,5 +1,7 @@
 # Ink Studio
 
+> **This fork adds InkPen Lab** — a headless adapter that lets an AI agent hold the pen (no image-generation model). See [INKPEN-LAB.md](./INKPEN-LAB.md) for details and examples.
+
 Painting, comics and animation software for Windows, macOS and Linux. Free, open source, works offline. No account, no AI features.
 
 [Website](https://praisesora.github.io/inkstudio/) · [Download](https://github.com/praisesora/inkstudio/releases/latest) · [Changelog](./CHANGELOG.md) · [Discord](https://discord.gg/37dYhgBePe) · [X](https://x.com/inkstudio_app) · [Issues](https://github.com/praisesora/inkstudio/issues)
