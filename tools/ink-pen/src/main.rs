@@ -192,7 +192,11 @@ impl S {
             .send_command(EngineCommand::SetFullBrushConfig(Box::new(b)));
         Ok(())
     }
-    fn stroke(&mut self, pts: &[[f32; 3]]) -> R<()> {
+    /// Returns whether the engine committed the stroke to history. A stroke
+    /// that changes nothing (e.g. erasing an already-empty layer) produces
+    /// no history entry and no `StrokeCommitted` event; that is a normal
+    /// no-op, not a broken session.
+    fn stroke(&mut self, pts: &[[f32; 3]]) -> R<bool> {
         if pts.is_empty() || pts.len() > 2048 {
             return Err("stroke: 1..2048 samples".into());
         }
@@ -233,17 +237,60 @@ impl S {
             self.broken = true;
             return Err("input queue filled; restart session".into());
         }
+        // Completion signals, in queue order: a history-changing stroke emits
+        // StrokeCommitted (or HistoryChanged) while the pen-up sample is
+        // processed, before the throttled PointerStat for that pen-up is
+        // flushed. So a PointerStat reporting pressure 0 at the pen-up point
+        // with no commit event ahead of it means the stroke changed nothing.
+        let [lx, ly, _] = *pts.last().unwrap();
         let d = Instant::now() + Duration::from_secs(5);
         while Instant::now() < d {
-            if let Ok(EngineEvent::StrokeCommitted { .. }) =
-                self.h.events().recv_timeout(Duration::from_millis(15))
-            {
-                self.num += 1;
-                return Ok(());
+            match self.h.events().recv_timeout(Duration::from_millis(15)) {
+                Ok(EngineEvent::StrokeCommitted { .. } | EngineEvent::HistoryChanged { .. }) => {
+                    self.num += 1;
+                    return Ok(true);
+                }
+                Ok(EngineEvent::PointerStat {
+                    doc_x: Some(x),
+                    doc_y: Some(y),
+                    pressure,
+                }) if pressure == 0.
+                    && (x as f32 - lx).abs() <= 1.
+                    && (y as f32 - ly).abs() <= 1. =>
+                {
+                    // Settle briefly in case a commit was deferred past the
+                    // pen-up telemetry, then accept the stroke as a no-op.
+                    let settle = Instant::now() + Duration::from_millis(50);
+                    while Instant::now() < settle {
+                        match self.h.events().recv_timeout(Duration::from_millis(10)) {
+                            Ok(
+                                EngineEvent::StrokeCommitted { .. }
+                                | EngineEvent::HistoryChanged { .. },
+                            ) => {
+                                self.num += 1;
+                                return Ok(true);
+                            }
+                            Ok(EngineEvent::EngineCrashed { message }) => {
+                                self.broken = true;
+                                return Err(format!("engine crashed: {message}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(false);
+                }
+                Ok(EngineEvent::EngineCrashed { message }) => {
+                    self.broken = true;
+                    return Err(format!("engine crashed: {message}"));
+                }
+                _ => {}
             }
         }
-        self.broken = true;
-        Err("stroke not confirmed within 5 seconds; restart session".into())
+        // No commit and no pen-up telemetry within the deadline. The stroke
+        // may still land late, but the drawing must stay reachable: warn and
+        // carry on instead of bricking the session.
+        eprintln!("warning: stroke not confirmed within 5 seconds; treating as no-op");
+        Ok(false)
     }
     fn status(&self) -> Value {
         let docs = self.h.documents();
@@ -264,7 +311,10 @@ impl S {
                 tool,
                 opacity,
             } => self.brush(&color, size, &tool, opacity)?,
-            C::Stroke { points } => self.stroke(&points)?,
+            C::Stroke { points } => {
+                let committed = self.stroke(&points)?;
+                return Ok(json!({"committed": committed}));
+            }
             C::Layer { name } => {
                 if name.trim().is_empty()
                     || name.chars().count() > 60
