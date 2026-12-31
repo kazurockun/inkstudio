@@ -4,7 +4,7 @@ use ink_engine::io::{encode_rgba8_to_png, serialize_ink_document};
 use ink_engine::{
     CameraState, CanvasColorMode, CanvasDimensions, EngineCommand, EngineConfig, EngineEvent,
     EngineHandle, FlattenOptions, GpuInitPreferences, InputProducers, LayerNodeMeta,
-    NativeBrushConfig, NativeInputSample, SurfaceTarget, ViewportRect,
+    NativeBrushConfig, NativeInputSample, RectI32, SurfaceTarget, ViewportRect,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -34,6 +34,12 @@ enum C {
     },
     Stroke {
         points: Vec<[f32; 3]>,
+        /// "reject" (default): any sample outside the canvas rejects the
+        /// whole stroke. "clamp": finite out-of-canvas coordinates are
+        /// pulled onto the canvas edge and counted in the result.
+        /// NaN/infinite/extreme values are rejected in both modes.
+        #[serde(default = "reject")]
+        bounds: String,
     },
     Layer {
         name: String,
@@ -42,6 +48,14 @@ enum C {
     Status,
     Preview {
         name: String,
+        /// Optional cap on the longer output side (aspect preserved),
+        /// applied after `region` cropping.
+        #[serde(default)]
+        max_dim: Option<u32>,
+        /// Optional document-space crop [x, y, width, height]; must lie
+        /// fully inside the canvas.
+        #[serde(default)]
+        region: Option<[i64; 4]>,
     },
     Save {
         name: String,
@@ -55,6 +69,29 @@ fn pen() -> String {
 }
 fn one() -> f32 {
     1.
+}
+fn reject() -> String {
+    "reject".into()
+}
+/// Compatibility version of the JSONL protocol. Bump only on breaking
+/// changes; additive features are announced via `capabilities` in status.
+const PROTOCOL_COMPAT: u32 = 1;
+const CAPABILITIES: &[&str] = &[
+    "stroke.committed",
+    "stroke.bounds-clamp",
+    "stroke.outcome",
+    "preview.max_dim",
+    "preview.region",
+    "status.protocol",
+    "status.revision",
+    "status.metrics",
+];
+fn peak_rss_kib() -> Option<u64> {
+    let s = fs::read_to_string("/proc/self/status").ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
 }
 fn rgb(s: &str) -> R<[f32; 3]> {
     let b = s.as_bytes();
@@ -88,6 +125,16 @@ struct S {
     num: usize,
     serial: usize,
     broken: bool,
+    /// Canvas revision: bumped by every state-changing op (committed
+    /// stroke, layer create/select, undo). Preview reports the revision
+    /// it rendered so clients can tell which state an image shows.
+    revision: u64,
+    started: Instant,
+    commands: u64,
+    strokes_noop: u64,
+    strokes_unknown: u64,
+    clamped_points: u64,
+    previews: u64,
 }
 impl Drop for S {
     fn drop(&mut self) {
@@ -154,6 +201,13 @@ impl S {
             num: 0,
             serial: 0,
             broken: false,
+            revision: 0,
+            started: Instant::now(),
+            commands: 0,
+            strokes_noop: 0,
+            strokes_unknown: 0,
+            clamped_points: 0,
+            previews: 0,
         };
         s.brush("#202533", 5., "pen", 1.)?;
         s.h.render_document_flattened(
@@ -192,22 +246,49 @@ impl S {
             .send_command(EngineCommand::SetFullBrushConfig(Box::new(b)));
         Ok(())
     }
-    /// Returns whether the engine committed the stroke to history. A stroke
-    /// that changes nothing (e.g. erasing an already-empty layer) produces
-    /// no history entry and no `StrokeCommitted` event; that is a normal
-    /// no-op, not a broken session.
-    fn stroke(&mut self, pts: &[[f32; 3]]) -> R<bool> {
-        if pts.is_empty() || pts.len() > 2048 {
+    /// Draw one stroke. Returns (outcome, clamped_points) where outcome is
+    /// "committed" (history entry made), "noop" (confirmed no change,
+    /// e.g. erasing an already-empty layer), or "unknown" (no confirmation
+    /// within the deadline; the stroke may still land, so callers must
+    /// not blindly resend it).
+    fn stroke(&mut self, pts_in: &[[f32; 3]], bounds: &str) -> R<(&'static str, usize)> {
+        if pts_in.is_empty() || pts_in.len() > 2048 {
             return Err("stroke: 1..2048 samples".into());
         }
-        for &[x, y, p] in pts {
-            if !(0.0..self.w as f32).contains(&x)
-                || !(0.0..self.y as f32).contains(&y)
-                || !(0.0..=1.).contains(&p)
-            {
-                return Err("coordinates outside canvas or pressure outside 0..1".into());
-            }
+        if !matches!(bounds, "reject" | "clamp") {
+            return Err("bounds must be \"reject\" or \"clamp\"".into());
         }
+        let (max_x, max_y) = ((self.w - 1) as f32, (self.y - 1) as f32);
+        let mut clamped = 0usize;
+        let mut owned: Vec<[f32; 3]>;
+        let pts: &[[f32; 3]] = if bounds == "clamp" {
+            owned = Vec::with_capacity(pts_in.len());
+            for &[x, y, p] in pts_in {
+                if !x.is_finite() || !y.is_finite() || x.abs() > 1e6 || y.abs() > 1e6 {
+                    return Err("coordinates must be finite".into());
+                }
+                if !(0.0..=1.).contains(&p) {
+                    return Err("pressure outside 0..1".into());
+                }
+                let (cx, cy) = (x.clamp(0., max_x), y.clamp(0., max_y));
+                if cx != x || cy != y {
+                    clamped += 1;
+                }
+                owned.push([cx, cy, p]);
+            }
+            &owned
+        } else {
+            for &[x, y, p] in pts_in {
+                if !(0.0..self.w as f32).contains(&x)
+                    || !(0.0..self.y as f32).contains(&y)
+                    || !(0.0..=1.).contains(&p)
+                {
+                    return Err("coordinates outside canvas or pressure outside 0..1".into());
+                }
+            }
+            pts_in
+        };
+        self.clamped_points += clamped as u64;
         self.t = self.t.max(ink_engine::clock::now_ms());
         let mut samples = Vec::new();
         for (i, &[x, y, p]) in pts.iter().chain(pts.last()).enumerate() {
@@ -248,7 +329,8 @@ impl S {
             match self.h.events().recv_timeout(Duration::from_millis(15)) {
                 Ok(EngineEvent::StrokeCommitted { .. } | EngineEvent::HistoryChanged { .. }) => {
                     self.num += 1;
-                    return Ok(true);
+                    self.revision += 1;
+                    return Ok(("committed", clamped));
                 }
                 Ok(EngineEvent::PointerStat {
                     doc_x: Some(x),
@@ -268,7 +350,8 @@ impl S {
                                 | EngineEvent::HistoryChanged { .. },
                             ) => {
                                 self.num += 1;
-                                return Ok(true);
+                                self.revision += 1;
+                                return Ok(("committed", clamped));
                             }
                             Ok(EngineEvent::EngineCrashed { message }) => {
                                 self.broken = true;
@@ -277,7 +360,8 @@ impl S {
                             _ => {}
                         }
                     }
-                    return Ok(false);
+                    self.strokes_noop += 1;
+                    return Ok(("noop", clamped));
                 }
                 Ok(EngineEvent::EngineCrashed { message }) => {
                     self.broken = true;
@@ -289,19 +373,24 @@ impl S {
         // No commit and no pen-up telemetry within the deadline. The stroke
         // may still land late, but the drawing must stay reachable: warn and
         // carry on instead of bricking the session.
-        eprintln!("warning: stroke not confirmed within 5 seconds; treating as no-op");
-        Ok(false)
+        eprintln!("warning: stroke not confirmed within 5 seconds; outcome unknown");
+        self.strokes_unknown += 1;
+        Ok(("unknown", clamped))
     }
     fn status(&self) -> Value {
         let docs = self.h.documents();
         let m = docs.read();
         let d = m.active_document().unwrap();
-        json!({"backend":self.h.diagnostics().backend,"width":self.w,"height":self.y,"committed_strokes":self.num,"layers":d.layers.iter().map(|l|&l.meta.name).collect::<Vec<_>>(),"active_layer":d.active_layer().map(|l|&l.meta.name),"can_undo":d.history.snapshot().can_undo})
+        json!({"backend":self.h.diagnostics().backend,"width":self.w,"height":self.y,"committed_strokes":self.num,"layers":d.layers.iter().map(|l|&l.meta.name).collect::<Vec<_>>(),"active_layer":d.active_layer().map(|l|&l.meta.name),"can_undo":d.history.snapshot().can_undo,
+        "revision":self.revision,
+        "protocol":{"compat":PROTOCOL_COMPAT,"inkpen_version":env!("CARGO_PKG_VERSION"),"capabilities":CAPABILITIES},
+        "metrics":{"commands":self.commands,"strokes_committed":self.num,"strokes_noop":self.strokes_noop,"strokes_unknown":self.strokes_unknown,"clamped_points":self.clamped_points,"previews":self.previews,"uptime_ms":self.started.elapsed().as_millis() as u64,"peak_rss_kib":peak_rss_kib()}})
     }
     fn act(&mut self, c: C, root: &Path) -> R<Value> {
         if self.broken {
             return Err("interrupted session; restart".into());
         }
+        self.commands += 1;
         match c {
             C::New { .. } => return Err("already open: use a fresh process".into()),
             C::Status => return Ok(self.status()),
@@ -311,9 +400,15 @@ impl S {
                 tool,
                 opacity,
             } => self.brush(&color, size, &tool, opacity)?,
-            C::Stroke { points } => {
-                let committed = self.stroke(&points)?;
-                return Ok(json!({"committed": committed}));
+            C::Stroke { points, bounds } => {
+                let (outcome, clamped) = self.stroke(&points, &bounds)?;
+                return Ok(json!({
+                    "committed": outcome == "committed",
+                    "changed": outcome == "committed",
+                    "outcome": outcome,
+                    "clamped": clamped,
+                    "revision": self.revision,
+                }));
             }
             C::Layer { name } => {
                 if name.trim().is_empty()
@@ -346,6 +441,7 @@ impl S {
                     );
                 }
                 drop(m);
+                self.revision += 1;
                 self.h.send_command(EngineCommand::SyncActiveDocument);
             }
             C::Undo => {
@@ -357,17 +453,58 @@ impl S {
                 }
                 d.undo();
                 drop(m);
+                self.revision += 1;
                 self.h.send_command(EngineCommand::SyncActiveDocument);
             }
-            C::Preview { name } => {
-                let (w, h, rgba) = self
-                    .h
-                    .render_document_flattened(None, FlattenOptions::default())?;
+            C::Preview {
+                name,
+                max_dim,
+                region,
+            } => {
+                if let Some(m) = max_dim {
+                    if !(16..=2048).contains(&m) {
+                        return Err("max_dim must be 16..2048".into());
+                    }
+                }
+                let region_rect = match region {
+                    Some([x, y, w, h]) => {
+                        if x < 0
+                            || y < 0
+                            || w < 1
+                            || h < 1
+                            || x + w > self.w as i64
+                            || y + h > self.y as i64
+                        {
+                            return Err(
+                                "region [x,y,w,h] must lie fully inside the canvas".into()
+                            );
+                        }
+                        Some(RectI32 {
+                            x: x as i32,
+                            y: y as i32,
+                            width: w as u32,
+                            height: h as u32,
+                        })
+                    }
+                    None => None,
+                };
+                // Engine order: crop to region first, then cap the longer
+                // side at max_dim (aspect preserved, never upscales).
+                let (w, h, rgba) = self.h.render_document_flattened(
+                    None,
+                    FlattenOptions {
+                        max_dim,
+                        region: region_rect,
+                        ..Default::default()
+                    },
+                )?;
                 let b = encode_rgba8_to_png(w, h, &rgba)?;
                 output(root, &name, ".png")?
                     .write_all(&b)
                     .map_err(|e| e.to_string())?;
-                return Ok(json!({"name":name,"width":w,"height":h,"bytes":b.len()}));
+                self.previews += 1;
+                return Ok(json!({"name":name,"width":w,"height":h,"bytes":b.len(),
+                    "max_dim":max_dim,"region":region,"revision":self.revision}));
             }
             C::Save { name } => {
                 let docs = self.h.documents();
