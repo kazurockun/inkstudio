@@ -353,6 +353,96 @@ fn test_wave2b_bare_alt_suppresses_stylus_and_remapped_modifiers_work() {
 }
 
 #[test]
+fn test_strokes_in_the_running_engine_snap_to_the_rulers_of_their_layer() {
+    let _guard = crate::lock_dx12_test();
+    let Some((handle, mut producers)) = spawn_test_engine(512, 512) else {
+        return;
+    };
+    let mut stroke = |x: f32, y: f32, step: (f32, f32), count: u8| {
+        let start = clock::now_ms();
+        for i in 0..=count {
+            let is_last = i == count;
+            assert!(producers.wintab.push(NativeInputSample {
+                phys_x: x + i as f32 * step.0,
+                phys_y: y + i as f32 * step.1,
+                pressure: if is_last { 0.0 } else { 0.9 },
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                timestamp_ms: start + i as f64 * 4.0,
+                buttons: if is_last { 0 } else { 1 },
+                phase: if i == 0 { 1 } else if is_last { 3 } else { 2 },
+                backend: 1,
+            }));
+        }
+        assert!(wait_for_stroke_commit(&handle, Duration::from_secs(3)));
+    };
+    let set_visible = |visible: bool| {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr.active_document_mut().unwrap();
+        let id = doc.active_layer_id.clone().unwrap();
+        let ruler = serde_json::json!([{
+            "id": "r", "kind": "parallel", "visible": visible, "x": 0.0, "y": 0.0, "angle": 0.0
+        }]);
+        doc.layer_mut(&id).unwrap().meta.rulers = serde_json::from_value(ruler).unwrap();
+    };
+
+    set_visible(true);
+    stroke(100.0, 150.0, (25.0, 10.0), 8);
+    assert!(read_active_layer_pixel(&handle, 225, 150)[3] > 200, "on the ruler");
+    assert_eq!(read_active_layer_pixel(&handle, 225, 200)[3], 0, "under the pen");
+
+    // Dots near a guide are held back until the pen lifts
+    {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr.active_document_mut().unwrap();
+        let id = doc.active_layer_id.clone().unwrap();
+        let rulers = doc.layer_mut(&id).unwrap().meta.rulers.as_mut().unwrap();
+        rulers[0].kind = crate::stroke::LayerRulerKind::Guide;
+        rulers[0].y = 60.0;
+    }
+    stroke(400.0, 64.0, (0.0, 0.0), 2);
+    let held = read_active_layer_pixel(&handle, 400, 64);
+
+    set_visible(false);
+    stroke(400.0, 164.0, (0.0, 0.0), 2);
+    assert_eq!(read_active_layer_pixel(&handle, 400, 164), held);
+    assert!(held[3] > 50, "the dot is drawn: {held:?}");
+    stroke(100.0, 350.0, (25.0, 10.0), 8);
+    assert!(read_active_layer_pixel(&handle, 225, 400)[3] > 200, "a hidden ruler is off");
+
+    // The symmetry ruler of the layer comes before the one of the canvas
+    handle.send_command(EngineCommand::SetSymmetryRuler(Some(SymmetryRulerConfig {
+        enabled: true,
+        mode: SymmetryMode::Horizontal,
+        center_y: 256.0,
+        ..Default::default()
+    })));
+    let set_symmetry = |visible: bool| {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        let doc = mgr.active_document_mut().unwrap();
+        let id = doc.active_layer_id.clone().unwrap();
+        let ruler = serde_json::json!([{
+            "id": "s", "kind": "symmetry", "visible": visible, "x": 256.0, "y": 0.0, "angle": 90.0
+        }]);
+        doc.layer_mut(&id).unwrap().meta.rulers = serde_json::from_value(ruler).unwrap();
+    };
+    set_symmetry(true);
+    stroke(20.0, 440.0, (3.0, 0.0), 8);
+    assert!(read_active_layer_pixel(&handle, 32, 440)[3] > 200);
+    assert!(read_active_layer_pixel(&handle, 480, 440)[3] > 200, "mirrored by the layer");
+    assert_eq!(read_active_layer_pixel(&handle, 32, 72)[3], 0, "not by the canvas");
+    set_symmetry(false);
+    stroke(20.0, 480.0, (3.0, 0.0), 8);
+    assert_eq!(read_active_layer_pixel(&handle, 480, 480)[3], 0);
+    assert!(read_active_layer_pixel(&handle, 32, 32)[3] > 200, "mirrored by the canvas");
+    handle.shutdown();
+}
+
+#[test]
 fn test_wave2b_stroke_barrier_flushes_active_stroke_before_undo_and_delete() {
     let _guard = crate::lock_dx12_test();
     let Some((handle, mut producers)) = spawn_test_engine(512, 512) else {
@@ -1645,5 +1735,59 @@ fn test_wave2b_fresh_stylus_down_breaks_stale_stylus_nav_lock() {
         "Fresh stylus stroke after stale nav lock must deposit opaque pigment at (220, 256)"
     );
 
+    handle.shutdown();
+}
+
+/// On the GPU the held stroke is painted again along the shape, and the freehand ink is gone.
+#[test]
+fn test_quick_shape_replaces_the_held_stroke_dx12() {
+    let _guard = crate::lock_dx12_test();
+    let Some((handle, mut producers)) = spawn_test_engine(512, 512) else {
+        return;
+    };
+    handle.send_command(EngineCommand::SetQuickShapeEnabled(true));
+    std::thread::sleep(Duration::from_millis(40));
+    let push = |producers: &mut InputProducers, x: f32, y: f32, phase: u8| {
+        assert!(producers.wintab.push(NativeInputSample {
+            phys_x: x,
+            phys_y: y,
+            pressure: if phase == 3 { 0.0 } else { 0.9 },
+            timestamp_ms: clock::now_ms(),
+            buttons: if phase == 3 { 0 } else { 1 },
+            phase,
+            backend: 1,
+            ..Default::default()
+        }));
+    };
+    for (x, y, phase) in [(100.0, 100.0, 1), (180.0, 180.0, 2), (260.0, 180.0, 2), (340.0, 100.0, 2)] {
+        push(&mut producers, x, y, phase);
+    }
+    let deadline = Instant::now() + crate::COLD_SHADER_TIMEOUT;
+    let id = 'hold: loop {
+        assert!(Instant::now() < deadline, "the hold must be reported");
+        for ev in handle.events().try_iter() {
+            if let EngineEvent::QuickShape(q) = ev {
+                break 'hold q.id;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    for y1 in [140.0, 100.0] {
+        let points = (0..=30)
+            .map(|i| {
+                let t = i as f64 / 30.0;
+                [100.0 + 240.0 * t, 100.0 + (y1 - 100.0) * t, f64::from(i == 0 || i == 30)]
+            })
+            .collect();
+        handle.send_command(EngineCommand::QuickShapeApply { id, points });
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    push(&mut producers, 340.0, 100.0, 3);
+    assert!(wait_for_stroke_commit(&handle, crate::COLD_SHADER_TIMEOUT));
+    for x in [104, 220, 336] {
+        assert!(read_active_layer_pixel(&handle, x, 100)[3] > 180, "line at {x}");
+    }
+    assert_eq!(read_active_layer_pixel(&handle, 220, 180)[3], 0, "no freehand ink");
+    assert_eq!(read_active_layer_pixel(&handle, 330, 138)[3], 0, "no earlier shape");
     handle.shutdown();
 }

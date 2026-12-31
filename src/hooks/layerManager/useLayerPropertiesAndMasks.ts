@@ -6,8 +6,8 @@ import {
   LayerColorLabel,
   LayerItem,
   LayerStyles,
-  isFolderLikeLayer,
 } from '../../types/editor';
+import { LayerRuler } from '../../types/perspective';
 import { ADJUSTMENT_LABELS, sliderAdjustment } from '../../utils/adjustmentTypes';
 
 export interface SetBlendModeOptions {
@@ -628,7 +628,7 @@ export function useLayerPropertiesAndMasks(
       if (!preview) {
         const prev = layersRef.current;
         const target = prev.find((l) => l.id === id);
-        if (!styles || !target || isFolderLikeLayer(target) || isLayerEffectivelyLocked(prev, target.id)) return;
+        if (!styles || !target || target.type === 'adjustment' || isLayerEffectivelyLocked(prev, target.id)) return;
         preview = { docId, layerId: target.id, original: target.styles, latest: undefined };
       }
       stylesPreviewRef.current = styles ? preview : null;
@@ -651,7 +651,7 @@ export function useLayerPropertiesAndMasks(
     (id: string, styles: LayerStyles) => {
       const prev = layersRef.current;
       const target = prev.find((l) => l.id === id);
-      if (!target || isFolderLikeLayer(target) || isLayerEffectivelyLocked(prev, id)) return;
+      if (!target || target.type === 'adjustment' || isLayerEffectivelyLocked(prev, id)) return;
       const docId = activeSessionIdRef.current;
       const preview = stylesPreviewRef.current;
       stylesPreviewRef.current = null;
@@ -676,7 +676,29 @@ export function useLayerPropertiesAndMasks(
     [activeSessionIdRef, enqueuePreviewSync, layersRef, setStylesInState]
   );
 
+  const changeLayerRulers = useCallback(
+    (id: string, change: (rulers: LayerRuler[]) => LayerRuler[]) => {
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === id);
+      if (!target || isLayerEffectivelyLocked(prev, id)) return;
+      const rulers = change(target.rulers ?? []);
+      const next = prev.map((l) => (l.id === id ? { ...l, rulers } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, id, {
+          rulers,
+          recordHistory: true,
+          historyLabel: t('Layer Rulers'),
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
+
   return {
+    stylesPreviewRef,
     toggleVisibility,
     setOpacity,
     setBlendMode,
@@ -694,5 +716,6 @@ export function useLayerPropertiesAndMasks(
     updateAdjustmentData,
     updateLayerStyles,
     previewLayerStyles,
+    changeLayerRulers,
   };
 }

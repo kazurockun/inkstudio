@@ -37,6 +37,7 @@ import {
   isBuiltinBrushDeleted,
 } from './brushStorage';
 import { safeLocalStorageSetItem } from './safeStorage';
+import { PACK_BRUSHES } from './brushPack';
 
 export const BRUSH_SIZE_PRESETS: number[] = [
   0.5, 0.7, 1, 1.5, 2, 2.5, 3,
@@ -51,22 +52,27 @@ export const BRUSH_SIZE_PRESETS: number[] = [
 /**
  * Steps the given brush size down (-1) or up (+1) through BRUSH_SIZE_PRESETS cleanly.
  */
-export function stepBrushSizePreset(currentSize: number, direction: -1 | 1): number {
+export function stepBrushSizePreset(
+  currentSize: number,
+  direction: -1 | 1,
+  presets: number[] = BRUSH_SIZE_PRESETS
+): number {
   const eps = 0.04;
   if (direction > 0) {
-    for (let i = 0; i < BRUSH_SIZE_PRESETS.length; i++) {
-      if (BRUSH_SIZE_PRESETS[i] > currentSize + eps) {
-        return BRUSH_SIZE_PRESETS[i];
+    for (let i = 0; i < presets.length; i++) {
+      if (presets[i] > currentSize + eps) {
+        return presets[i];
       }
     }
-    return BRUSH_SIZE_PRESETS[BRUSH_SIZE_PRESETS.length - 1];
+    // A list in millimeters can end before the largest size
+    return Math.max(currentSize, presets[presets.length - 1]);
   } else {
-    for (let i = BRUSH_SIZE_PRESETS.length - 1; i >= 0; i--) {
-      if (BRUSH_SIZE_PRESETS[i] < currentSize - eps) {
-        return BRUSH_SIZE_PRESETS[i];
+    for (let i = presets.length - 1; i >= 0; i--) {
+      if (presets[i] < currentSize - eps) {
+        return presets[i];
       }
     }
-    return BRUSH_SIZE_PRESETS[0];
+    return Math.min(currentSize, presets[0]);
   }
 }
 
@@ -76,7 +82,7 @@ export const STORAGE_KEY_ACTIVE_DECORATION_PRESET = 'ink_studio_active_decoratio
 export const STORAGE_KEY_ACTIVE_ERASER_PRESET = 'ink_studio_active_eraser_preset';
 export const STORAGE_KEY_BOTTOM_TAB = 'ink_studio_left_bottom_tab';
 const STORAGE_KEY_PRESET_SCHEMA = 'ink_studio_brush_preset_schema_v';
-export const BUILTIN_PRESET_SCHEMA_VERSION = 8;
+export const BUILTIN_PRESET_SCHEMA_VERSION = 10;
 const SKETCH_PRESET_IDS = [
   'mechanical-pencil',
   'pencil-hb-2b',
@@ -116,18 +122,13 @@ export const LEGACY_PRESET_ID_MAP: Readonly<Record<string, BrushPresetId>> = {
   'oil-flat-alla-prima': 'alla-prima-portrait-flat',
   'thick-oil-impasto': 'classical-impasto-filbert',
   'dry-bristle-rake-paint': 'splash-speed-rake',
-  'concept-matte-chalk': 'comfy-flat-gouache',
-  'silky-portrait-round': 'lost-and-found-wedge',
-  'canvas-scumble-oil': 'alla-prima-portrait-flat',
   'soft-glaze-airbrush': 'lost-and-found-wedge',
-  'atmospheric-grain-shader': 'toned-chalk-scumble',
   'fine-detail-filbert': 'kolinsky-detail-sable',
   'blend-velvet-soft': 'feathered-soften-mop',
   'blend-oil-bristle': 'blender-oil-smear',
   'blend-matte-chalk': 'chalk-grain-blender',
   'blend-rake-hair': 'hair-fur-rake-smudge',
   'blend-canvas-scumble': 'chalk-grain-blender',
-  'blend-fingertip': 'feathered-soften-mop',
   // Retired v5 IDs redirected cleanly to dedicated pencils
   'silky-sketcher': 'hb-graphite-pencil',
   'blender-textured-pencil': 'sketch-pencil-2b',
@@ -339,6 +340,9 @@ export interface BrushPersistentSettings {
   brushDensity?: number;
   adjustDensityByGap?: boolean;
   cspRules?: boolean;
+  photoshopRules?: boolean;
+  tipNoise?: boolean;
+  mypaint?: BrushSettings['mypaint'];
   blendTipsMode?: CspBlendTipsMode;
   brushCombineMode?: CspBrushCombineMode;
   spacing?: number;
@@ -366,6 +370,7 @@ export interface BrushPersistentSettings {
   customTipAngleDynamics?: CspAngleDynamicsMode;
   customTipRotationRandomScale?: number;
   rotateCursor?: boolean;
+  hideCursor?: boolean;
   colorMixing?: boolean;
   perceptualMixing?: boolean;
   amountOfPaint?: number;
@@ -452,6 +457,11 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
   brushDensity: undefined,
   adjustDensityByGap: false,
   cspRules: undefined,
+  photoshopRules: undefined,
+  tipNoise: undefined,
+  krita: undefined,
+  procreate: undefined,
+  mypaint: undefined,
   blendTipsMode: 'normal',
   brushCombineMode: undefined,
   useTilt: false,
@@ -484,6 +494,7 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
   customTipAngleDynamics: 'none',
   customTipRotationRandomScale: 0,
   rotateCursor: undefined,
+  hideCursor: undefined,
   isColorTip: false,
   isDualToneTip: false,
   subTips: undefined,
@@ -569,6 +580,8 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
 
 let _memorySettingsCache: Record<string, BrushPersistentSettings> | null = null;
 let _saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+/** Saved settings of built-in brushes from before their first Brush Studio edit of this session. */
+const _settingsBeforeStudioEdit = new Map<string, BrushPersistentSettings | null>();
 
 /**
  * Clears the in-memory settings cache so subsequent reads re-load from localStorage.
@@ -580,6 +593,7 @@ export function resetBrushSettingsCache(): void {
     _saveDebounceTimer = null;
   }
   _memorySettingsCache = null;
+  _settingsBeforeStudioEdit.clear();
 }
 
 const SENSOR_KEYS = [
@@ -679,6 +693,15 @@ function sanitizePersistedBrushEntry(raw: unknown): BrushPersistentSettings | nu
   return copy as BrushPersistentSettings;
 }
 
+/** 2.5.0 saved the pictures of Krita and Procreate brushes here, which filled up localStorage. */
+function dropImportedPictures(entry: BrushPersistentSettings): boolean {
+  const old = entry as Record<string, unknown>;
+  const found = 'krita' in old || 'procreate' in old;
+  delete old.krita;
+  delete old.procreate;
+  return found;
+}
+
 export function loadAllSavedBrushSettings(): Record<string, BrushPersistentSettings> {
   if (_memorySettingsCache) return _memorySettingsCache;
   try {
@@ -686,9 +709,15 @@ export function loadAllSavedBrushSettings(): Record<string, BrushPersistentSetti
     const parsedRaw: unknown = raw ? JSON.parse(raw) : {};
     const parsed: Record<string, BrushPersistentSettings> = {};
     if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
+      let hadPictures = false;
       for (const [id, entry] of Object.entries(parsedRaw as Record<string, unknown>)) {
         const clean = sanitizePersistedBrushEntry(entry);
-        if (clean) parsed[id] = clean;
+        if (!clean) continue;
+        hadPictures = dropImportedPictures(clean) || hadPictures;
+        parsed[id] = clean;
+      }
+      if (hadPictures) {
+        safeLocalStorageSetItem(STORAGE_KEY_SETTINGS, JSON.stringify(parsed), 'brush settings');
       }
     }
     if (typeof localStorage !== 'undefined') {
@@ -751,6 +780,15 @@ export function loadAllSavedBrushSettings(): Record<string, BrushPersistentSetti
             }
           }
         }
+        // Some pack brushes carry the id of a much older brush, whose saved settings would hide them
+        if (storedVer < 10) {
+          for (const { id } of PACK_BRUSHES) {
+            if (parsed[id]) {
+              delete parsed[id];
+              mutated = true;
+            }
+          }
+        }
         if (mutated) {
           safeLocalStorageSetItem(STORAGE_KEY_SETTINGS, JSON.stringify(parsed), 'brush settings');
         }
@@ -779,6 +817,9 @@ const PERSISTENT_KEYS: (keyof BrushPersistentSettings)[] = [
   'brushDensity',
   'adjustDensityByGap',
   'cspRules',
+  'photoshopRules',
+  'tipNoise',
+  'mypaint',
   'blendTipsMode',
   'brushCombineMode',
   'spacing',
@@ -806,6 +847,7 @@ const PERSISTENT_KEYS: (keyof BrushPersistentSettings)[] = [
   'customTipAngleDynamics',
   'customTipRotationRandomScale',
   'rotateCursor',
+  'hideCursor',
   'colorMixing',
   'perceptualMixing',
   'amountOfPaint',
@@ -988,20 +1030,47 @@ export function flushPendingBrushSettingsSave(): void {
   }
 }
 
-export function deleteSavedBrushSettings(presetId: string): void {
-  if (!presetId) return;
+/**
+ * Brush Studio edits are saved into the brush right away. Call this before each edit, so that
+ * `undoStudioEditsOfBuiltinBrush` can give a built-in brush its own look back.
+ */
+export function rememberBuiltinBrushBeforeStudioEdit(presetId: string): void {
+  if (_settingsBeforeStudioEdit.has(presetId) || !getBuiltinBrushConfig(presetId)) return;
+  _settingsBeforeStudioEdit.set(presetId, getSavedBrushSettings(presetId));
+}
+
+/**
+ * Puts a built-in brush back to how it was before it was edited in Brush Studio, once the edits
+ * are saved as a new brush. Returns its settings, or null when there was nothing to undo.
+ */
+export function undoStudioEditsOfBuiltinBrush(presetId: string): Partial<BrushSettings> | null {
+  const before = _settingsBeforeStudioEdit.get(presetId);
+  if (before === undefined) return null;
+  _settingsBeforeStudioEdit.delete(presetId);
   const all = loadAllSavedBrushSettings();
-  if (all[presetId]) {
-    delete all[presetId];
-    _memorySettingsCache = all;
-    flushMemoryCacheToStorage();
+  if (before) all[presetId] = before;
+  else delete all[presetId];
+  flushMemoryCacheToStorage();
+  return getEffectiveBrushSettings(presetId);
+}
+
+export function deleteSavedBrushSettings(...presetIds: string[]): void {
+  const all = loadAllSavedBrushSettings();
+  let changed = false;
+  for (const id of presetIds) {
+    _settingsBeforeStudioEdit.delete(id);
+    if (!all[id]) continue;
+    delete all[id];
+    changed = true;
   }
+  if (changed) flushMemoryCacheToStorage();
 }
 
 export function resetBrushSettingsToDefault(
   presetId: string,
   customBrushes?: CspBrush[]
 ): Partial<BrushSettings> {
+  _settingsBeforeStudioEdit.delete(presetId);
   const all = loadAllSavedBrushSettings();
   if (all[presetId]) {
     delete all[presetId];
@@ -1149,6 +1218,7 @@ export function getActiveDecorationPresetId(): string {
 
 export function saveActiveDecorationPresetId(presetId: string): void {
   if (!presetId || isBuiltinEraserPresetId(migrateLegacyPresetId(presetId))) return;
+  if (getCachedCustomBrushes().find((b) => b.id === presetId)?.category === 'eraser') return;
   safeLocalStorageSetItem(
     STORAGE_KEY_ACTIVE_DECORATION_PRESET,
     presetId,
@@ -1224,6 +1294,11 @@ export function getEffectiveBrushSettings(
         brushDensity: cspMatch.brushDensity,
         adjustDensityByGap: cspMatch.adjustDensityByGap,
         cspRules: cspMatch.cspRules,
+        photoshopRules: cspMatch.photoshopRules,
+        tipNoise: cspMatch.tipNoise,
+        krita: cspMatch.krita,
+        procreate: cspMatch.procreate,
+        mypaint: cspMatch.mypaint,
         blendTipsMode: cspMatch.blendTipsMode,
         brushCombineMode: cspMatch.brushCombineMode,
         opacity: cspMatch.opacity,

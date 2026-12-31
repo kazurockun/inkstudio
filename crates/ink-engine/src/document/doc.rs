@@ -14,6 +14,7 @@ use crate::history::{
 use crate::io::compositor_cpu;
 use crate::io::png_codec;
 use crate::memory::ScratchBackend;
+use crate::stroke::{LayerRuler, LayerRulerScope, SymmetryRulerConfig};
 use crate::tiles::{
     convert_tile_bytes, is_raw_empty, parse_hex_rgba8, CowTileDelta, RectI32, SparseLayerGrid,
     TileCoord, TileData, TileFormat, TileKind, BYTES_32BIT, BYTES_R16F,
@@ -79,7 +80,7 @@ impl LayerNode {
 
 /// Equal JSON, where 50.0 and 50 are the same number: the app turns one into the other. Reading
 /// a number from JSON can also change its last bit, so a tiny difference counts as equal.
-fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+pub fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value::{Array, Number, Object};
     match (a, b) {
         (Number(a), Number(b)) => match (a.as_f64(), b.as_f64()) {
@@ -91,6 +92,27 @@ fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
             a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_json(v, w)))
         }
         _ => a == b,
+    }
+}
+
+/// Ids of the folders that hold the pages of a spread start with these.
+pub const SPREAD_LEFT_FOLDER: &str = "spread-left-";
+pub const SPREAD_RIGHT_FOLDER: &str = "spread-right-";
+
+fn is_spread_page(layer_id: &str) -> bool {
+    [SPREAD_LEFT_FOLDER, SPREAD_RIGHT_FOLDER].iter().any(|p| layer_id.starts_with(p))
+}
+
+/// Keeps the rulers of a layer to its page when the folder of the page becomes an ordinary one,
+/// from where they would reach over to the other page. `copiedRulers` in the app does the same.
+pub fn keep_rulers_on_page(meta: &mut LayerNodeMeta) {
+    let is_page = is_spread_page(&meta.id);
+    for ruler in meta.rulers.iter_mut().flatten() {
+        ruler.scope = match ruler.scope {
+            LayerRulerScope::All | LayerRulerScope::Folder if is_page => LayerRulerScope::Layer,
+            LayerRulerScope::All => LayerRulerScope::Folder,
+            scope => scope,
+        };
     }
 }
 
@@ -118,6 +140,11 @@ pub struct Document {
     pub selection: Option<crate::selection::SparseSelectionMask>,
     pub dirty_for_render: bool,
     pub last_accessed_ms: u64,
+    /// Layers the canvas does not show although they are visible: cels of other animation frames.
+    /// Follows the display configuration, is never saved.
+    pub hidden_on_canvas: Arc<HashSet<LayerId>>,
+    /// Set only inside [`Self::ignoring_locks`].
+    ignores_locks: bool,
 }
 
 impl Document {
@@ -218,6 +245,8 @@ impl Document {
             selection: None,
             dirty_for_render: true,
             last_accessed_ms: now,
+            hidden_on_canvas: Arc::default(),
+            ignores_locks: false,
         };
 
         // Generate tiny 64×64 PNG thumbnail for the background layer immediately
@@ -271,6 +300,8 @@ impl Document {
             selection: None,
             dirty_for_render: true,
             last_accessed_ms: now,
+            hidden_on_canvas: Arc::default(),
+            ignores_locks: false,
         }
     }
 
@@ -331,7 +362,7 @@ impl Document {
                 canvas_resize_delta: None,
                 document_state_delta: Some(delta_val),
                 selection_delta: None,
-                stroke_list_delta: None,
+                stroke_list_deltas: Vec::new(),
                 content_delta: None,
                 peer_id: None,
                 stroke_id: None,
@@ -386,6 +417,90 @@ impl Document {
             cur_id = node.meta.parent_id.as_deref();
         }
         true
+    }
+
+    /// Whether the canvas shows the layer: visible, and neither it nor a folder around it is a cel
+    /// of another animation frame. For tools that work with what the user sees.
+    pub fn is_layer_shown(&self, layer_id: &str) -> bool {
+        if !self.is_layer_effectively_visible(layer_id) {
+            return false;
+        }
+        if self.hidden_on_canvas.is_empty() {
+            return true;
+        }
+        let mut cur_id = Some(layer_id);
+        for _ in 0..=64 {
+            let Some(id) = cur_id else { break };
+            if self.hidden_on_canvas.contains(id) {
+                return false;
+            }
+            cur_id = self.layer(id).and_then(|l| l.meta.parent_id.as_deref());
+        }
+        true
+    }
+
+    /// The folder of the page of a spread that a layer belongs to, the outermost one.
+    pub(super) fn spread_page_of(&self, layer_id: &str) -> Option<&LayerId> {
+        std::iter::successors(self.layer(layer_id), |l| self.layer(l.meta.parent_id.as_deref()?))
+            .take(64)
+            .map(|l| &l.meta.id)
+            .filter(|id| is_spread_page(id))
+            .last()
+    }
+
+    /// Rulers that a stroke on this layer snaps to. Those of hidden layers and of cels that are
+    /// not on this frame are off.
+    pub fn rulers_for_layer(
+        &self,
+        layer_id: &str,
+        cel_visibility: &HashMap<LayerId, bool>,
+    ) -> Vec<LayerRuler> {
+        let folders_of = |id: &str| {
+            let mut folders = Vec::new();
+            let mut parent = self.layer(id).and_then(|n| n.meta.parent_id.as_ref());
+            while let Some(id) = parent.filter(|_| folders.len() < 64) {
+                folders.push(id);
+                parent = self.layer(id).and_then(|n| n.meta.parent_id.as_ref());
+            }
+            folders
+        };
+        let folders = folders_of(layer_id);
+        let is_on_frame = |id: &LayerId| {
+            folders_of(id).into_iter().chain([id]).all(|id| cel_visibility.get(id) != Some(&false))
+        };
+        let active_page = self.spread_page_of(layer_id);
+        let applying = |node: &LayerNode| {
+            let page = self.spread_page_of(&node.meta.id);
+            let is_same_page = page.is_none() || page == active_page;
+            let is_own = node.meta.id == layer_id || folders.contains(&&node.meta.id);
+            // Outside of all folders, that is every layer
+            let is_same_folder = node.meta.parent_id.as_ref().is_none_or(|id| folders.contains(&id));
+            move |ruler: &&LayerRuler| match ruler.scope {
+                LayerRulerScope::All => is_same_page,
+                LayerRulerScope::Layer => is_own,
+                LayerRulerScope::Folder => is_same_folder && is_same_page,
+            }
+        };
+        self.layers
+            .iter()
+            .filter(|n| n.meta.rulers.as_ref().is_some_and(|r| !r.is_empty()))
+            .filter(|n| is_on_frame(&n.meta.id))
+            .filter(|n| self.is_layer_effectively_visible(&n.meta.id))
+            .flat_map(|n| n.meta.rulers.iter().flatten().filter(applying(n)))
+            .cloned()
+            .collect()
+    }
+
+    /// The symmetry ruler among `rulers`, those that apply to this layer. One of its own comes first.
+    pub fn symmetry_for_layer(
+        &self,
+        layer_id: &str,
+        rulers: &[LayerRuler],
+    ) -> Option<SymmetryRulerConfig> {
+        let own = self.layer(layer_id).and_then(|n| n.meta.rulers.as_deref()).unwrap_or_default();
+        let is_own = |ruler: &&LayerRuler| own.contains(ruler);
+        let mut own_first = rulers.iter().filter(is_own).chain(rulers.iter());
+        own_first.find_map(LayerRuler::symmetry)
     }
 
     /// Computes effective opacity walking up the folder parent chain.
@@ -487,7 +602,7 @@ impl Document {
             canvas_resize_delta: None,
             document_state_delta: None,
             selection_delta: None,
-            stroke_list_delta: None,
+            stroke_list_deltas: Vec::new(),
             content_delta: None,
             peer_id: None,
             stroke_id: None,
@@ -570,8 +685,20 @@ impl Document {
         false
     }
 
+    /// Runs `op` as if no layer was locked. Locks stop the user's own edits; a change that a
+    /// collaborator has made already, or a redraw from layer data, must land on locked layers too.
+    pub fn ignoring_locks<R>(&mut self, op: impl FnOnce(&mut Self) -> R) -> R {
+        let before = std::mem::replace(&mut self.ignores_locks, true);
+        let result = op(self);
+        self.ignores_locks = before;
+        result
+    }
+
     /// Returns true if the layer itself or any ancestor folder is locked.
     pub fn is_layer_effectively_locked(&self, layer_id: &str) -> bool {
+        if self.ignores_locks {
+            return false;
+        }
         let mut cur_id: Option<&str> = Some(layer_id);
         let mut depth = 0usize;
         while let Some(id) = cur_id {
@@ -676,6 +803,9 @@ impl Document {
     /// Returns true if the layer cannot be deleted because it, any ancestor folder,
     /// or any descendant inside it is locked.
     pub fn is_layer_protected_from_delete(&self, layer_id: &str) -> bool {
+        if self.ignores_locks {
+            return false;
+        }
         if self.is_layer_effectively_locked(layer_id) {
             return true;
         }
@@ -763,11 +893,26 @@ impl Document {
         let escape = self.resolve_unlocked_ancestor_escape(src_layer_id);
         let mut cloned = self.layers[idx].clone_cow(new_id.clone(), new_name);
         let insert_idx = if let Some((escaped_parent, top_idx)) = escape {
+            // Outside of the locked folder, a ruler would apply to other layers.
+            // `copiedRulers` in the app does the same.
+            let page = self.spread_page_of(src_layer_id);
+            let leaves_page =
+                page.is_some() && page != escaped_parent.as_deref().and_then(|id| self.spread_page_of(id));
+            for ruler in cloned.meta.rulers.iter_mut().flatten() {
+                if ruler.scope == LayerRulerScope::Folder || leaves_page {
+                    ruler.scope = LayerRulerScope::Layer;
+                }
+            }
             cloned.meta.parent_id = escaped_parent;
             top_idx
         } else {
             idx
         };
+        if is_spread_page(src_layer_id) {
+            let mut source = self.layers[idx].meta.clone();
+            keep_rulers_on_page(&mut source);
+            cloned.meta.rulers = source.rulers;
+        }
         let after_grid = (new_id.clone(), cloned.grid.clone_cow());
         let cloned_meta = cloned.meta.clone();
 
@@ -838,6 +983,7 @@ impl Document {
             || patch.mask_linked.is_some()
             || patch.adjustment_data.is_some()
             || patch.styles.is_some()
+            || patch.rulers.is_some()
             || patch.comic_frames.is_some()
             || patch.text_data.is_some()
             || patch.vector_strokes.is_some()
@@ -1016,6 +1162,9 @@ impl Document {
             node.meta.vector_strokes = Some(v);
             visual_changed = true;
         }
+        if let Some(v) = patch.rulers {
+            node.meta.rulers = Some(v);
+        }
         if let Some(light) = patch.impasto_light {
             node.meta.impasto_light = Some(light);
             visual_changed = true;
@@ -1190,7 +1339,7 @@ impl Document {
                 canvas_resize_delta: None,
                 document_state_delta: None,
                 selection_delta: None,
-                stroke_list_delta,
+                stroke_list_deltas: stroke_list_delta.into_iter().collect(),
                 content_delta: None,
                 peer_id: None,
                 stroke_id: None,
@@ -1685,6 +1834,11 @@ impl Document {
             &dst_before_impasto,
         ));
 
+        let merged = [src_id.clone(), dst_id.clone()].into();
+        let parent = self.layers[dst_idx].meta.parent_id.as_deref();
+        let rulers = self.merged_rulers(&merged, parent, Some(&dst_id));
+        self.layers[dst_idx].meta.rulers = rulers;
+
         self.layers.remove(src_idx);
         self.active_layer_id = Some(dst_id.clone());
         self.dirty_for_render = true;
@@ -2018,7 +2172,13 @@ impl Document {
             folder_meta.blend_mode
         };
         new_meta.clipped = folder_meta.clipped;
+        new_meta.styles = folder_meta.styles.clone();
         new_meta.parent_id = folder_meta.parent_id.clone();
+        new_meta.rulers = self.merged_rulers(
+            &to_remove,
+            new_meta.parent_id.as_deref(),
+            Some(&folder_meta.id),
+        );
         new_meta.has_mask = folder_meta.has_mask;
         new_meta.mask_enabled = folder_meta.mask_enabled;
         new_meta.mask_linked = folder_meta.mask_linked;
@@ -2150,7 +2310,7 @@ impl Document {
                 canvas_resize_delta: None,
                 document_state_delta: None,
                 selection_delta: None,
-                stroke_list_delta: None,
+                stroke_list_deltas: Vec::new(),
                 content_delta: None,
                 peer_id,
                 stroke_id,
@@ -2284,11 +2444,14 @@ impl Document {
         layer_id: &str,
         action_type: &str,
         label: &str,
-        tile_deltas: Vec<CowTileDelta>,
+        mut tile_deltas: Vec<CowTileDelta>,
         stroke_list_delta: Option<StrokeListDelta>,
         peer_id: Option<String>,
         stroke_id: Option<String>,
     ) -> String {
+        if let Some(node) = self.layer_mut(layer_id) {
+            node.grid.remove_relief_of_erased_paint(layer_id, &mut tile_deltas, None);
+        }
         let now = unix_now_ms();
         let entry_id = next_history_id("hist", now);
         self.history.push(HistoryEntry {
@@ -2307,7 +2470,7 @@ impl Document {
             canvas_resize_delta: None,
             document_state_delta: None,
             selection_delta: None,
-            stroke_list_delta,
+            stroke_list_deltas: stroke_list_delta.into_iter().collect(),
             content_delta: None,
             peer_id,
             stroke_id,
@@ -2450,7 +2613,7 @@ impl Document {
                 }),
                 document_state_delta,
                 selection_delta: None,
-                stroke_list_delta: None,
+                stroke_list_deltas: Vec::new(),
                 content_delta: None,
                 peer_id: None,
                 stroke_id: None,
@@ -2463,7 +2626,7 @@ impl Document {
 
     /// Puts content at its new place. `None` when the layer is gone or no longer of that type.
     fn set_resized_content(&mut self, content: ResizedContent) -> Option<ResizedContentDelta> {
-        let ResizedContent { layer_id, text_data, vector_strokes, comic_frames } = content;
+        let ResizedContent { layer_id, text_data, vector_strokes, comic_frames, rulers } = content;
         let node = self.layer_mut(&layer_id)?;
         let layer_type = node.meta.layer_type;
         let text = text_data
@@ -2472,11 +2635,14 @@ impl Document {
         let frames = comic_frames
             .filter(|_| node.meta.comic_frames.is_some())
             .and_then(|after| Some((node.meta.comic_frames.replace(after.clone())?, after)));
+        let rulers = rulers
+            .filter(|_| node.meta.rulers.is_some())
+            .and_then(|after| Some((node.meta.rulers.replace(after.clone())?, after)));
         let strokes = vector_strokes
             .filter(|_| layer_type == LayerType::Vector)
             .and_then(|after| self.set_stroke_list(&layer_id, after));
-        (text.is_some() || frames.is_some() || strokes.is_some())
-            .then_some(ResizedContentDelta { layer_id, text, frames, strokes })
+        (text.is_some() || frames.is_some() || strokes.is_some() || rulers.is_some())
+            .then_some(ResizedContentDelta { layer_id, text, frames, strokes, rulers })
     }
 
     /// Whether the text layer still has the text that the resize step left, on that side of it.
@@ -2851,6 +3017,16 @@ impl Document {
                         change.layers_changed = true;
                     }
                 }
+                if let Some((before, after)) = &content.rulers {
+                    let (from, to) = if is_undo { (after, before) } else { (before, after) };
+                    let is_same = |rulers| {
+                        same_json(&serde_json::json!(rulers), &serde_json::json!(from))
+                    };
+                    if node.meta.rulers.as_ref().is_some_and(is_same) {
+                        node.meta.rulers = Some(to.clone());
+                        change.layers_changed = true;
+                    }
+                }
                 if let Some(delta) = &content.strokes {
                     self.apply_stroke_step(delta, is_undo, &mut change);
                 }
@@ -3033,8 +3209,8 @@ impl Document {
             Self::record_delta_change(&mut change, delta);
         }
 
-        // 4. Vector strokes of the layer, in step with its pixels
-        if let Some(ref delta) = entry.stroke_list_delta {
+        // 4. Vector strokes of the layers, in step with their pixels
+        for delta in &entry.stroke_list_deltas {
             self.apply_stroke_step(delta, is_undo, &mut change);
         }
 
@@ -3223,6 +3399,8 @@ impl Document {
             selection: None,
             dirty_for_render: false,
             last_accessed_ms: self.last_accessed_ms,
+            hidden_on_canvas: Arc::clone(&self.hidden_on_canvas),
+            ignores_locks: false,
         }
     }
 

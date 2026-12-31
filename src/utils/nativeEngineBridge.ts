@@ -14,10 +14,18 @@ import type {
   VectorStroke,
   TonePosterizeStep,
 } from '../types/editor';
+import type { KritaBrushSpec } from '../types/kritaBrush';
+import type { ProcreateBrushSpec } from '../types/procreateBrush';
+import { isPixelOnlyVectorLayer } from '../types/editor';
 import type { CelFolder } from './celFolder';
 import { insertLayerFromSnapshot } from './layerSnapshot';
-import { applyStrokeListChange, strokeListChange, type StrokeListChange } from './vectorEngine';
-import type { PerspectiveRuler, StraightRuler } from '../types/perspective';
+import {
+  applyStrokeListChange,
+  strokeListChange,
+  type StrokeListChange,
+  type VectorEraserMode,
+} from './vectorEngine';
+import type { LayerRuler, PerspectiveRuler, StraightRuler } from '../types/perspective';
 import type {
   ModifierAction,
   ModifierKeySettings,
@@ -308,6 +316,17 @@ export interface NativePointerStatEvent {
   pressure: number;
 }
 
+/** The pen rests on stroke `id` (`points` is its raw path), adjusts its shape, or lifted. */
+export interface NativeQuickShapeEvent {
+  id: number;
+  phase: 'hold' | 'drag' | 'end';
+  points?: [number, number][];
+  x: number;
+  y: number;
+  shift: boolean;
+  alt: boolean;
+}
+
 export interface NativeWebviewPenSample {
   physX: number;
   physY: number;
@@ -390,6 +409,7 @@ export interface NativeLayerNodeMeta {
   styles?: unknown;
   comicFrames?: unknown;
   textData?: unknown;
+  rulers?: LayerRuler[];
   vectorStrokes?: unknown;
 }
 
@@ -436,6 +456,7 @@ export interface NativeLayerPropsPatch {
   styles?: unknown;
   comicFrames?: unknown;
   textData?: unknown;
+  rulers?: LayerRuler[];
   vectorStrokes?: unknown;
   recordHistory?: boolean;
   historyLabel?: string;
@@ -488,6 +509,7 @@ export interface NativeOpenDocumentResult {
   sourceFormat: string;
   fileSizeBytes?: number;
   skippedCorrectionLayers?: number;
+  importNotes?: import('../types/editor').ImportNote[];
 }
 
 export interface NativeSaveInkResult {
@@ -602,6 +624,17 @@ export interface NativeStrokeCommittedEvent {
   touchedCoords?: { tx: number; ty: number }[];
   /** CoW capture of `touchedCoords` taken inside the commit (collab sessions only). */
   collabCaptureId?: number;
+  /** The stroke added lines to a vector layer or erased some: what changed in its list. */
+  lineChange?: StrokeListChange;
+}
+
+interface NativeVectorLinesChangedEvent {
+  docId: string;
+  layerId: string;
+  strokeId: string;
+  change: StrokeListChange | null;
+  entryId: string | null;
+  history: NativeHistoryStateSnapshot;
 }
 
 /**
@@ -652,9 +685,11 @@ export interface NativeRecoveryCheckpointResult {
 const EVENT_CAMERA = 'native-engine://camera';
 const EVENT_DIAGNOSTICS = 'native-engine://diagnostics';
 const EVENT_POINTER_STAT = 'native-engine://pointer-stat';
+const EVENT_QUICK_SHAPE = 'native-engine://quick-shape';
 const EVENT_HISTORY = 'native-engine://history';
 const EVENT_THUMBNAILS = 'native-engine://thumbnails';
 const EVENT_STROKE_COMMITTED = 'native-engine://stroke-committed';
+const EVENT_VECTOR_LINES_CHANGED = 'native-engine://vector-lines-changed';
 const EVENT_COLLAB_LIVE_STROKE_START = 'native-engine://collab-live-stroke-start';
 const EVENT_COLLAB_LIVE_STROKE_CHUNK = 'native-engine://collab-live-stroke-chunk';
 const EVENT_COLLAB_LIVE_STROKE_CANCEL = 'native-engine://collab-live-stroke-cancel';
@@ -1021,18 +1056,19 @@ export function classifyNativeTool(tool: ToolType | string): NativeToolKind {
 /**
  * Phase 5/6 native capability check:
  * **100% of brush presets** and selection pen/eraser execute exclusively in native Rust DX12
- * `ink-engine` for raster layers, layer masks, and the sparse selection mask.
+ * `ink-engine` for raster and vector layers, layer masks, and the sparse selection mask.
  */
 export function canNativeEngineHandleBrush(
   tool: ToolType | string,
   bs: BrushSettings | null | undefined,
-  activeLayer?: Pick<LayerItem, 'type' | 'locked' | 'visible'> | null,
+  activeLayer?: Pick<LayerItem, 'type' | 'locked' | 'visible' | 'vectorStrokes'> | null,
   _isMaskMode: boolean = false
 ): boolean {
   if (tool === 'select-pen' || tool === 'select-eraser') return true;
   if (!isNativeStrokeTool(tool) || !bs) return false;
-  if (activeLayer && activeLayer.type !== 'raster') return false;
-  return true;
+  if (!activeLayer || activeLayer.type === 'raster') return true;
+  // On a layer with only pixels a line would replace them
+  return activeLayer.type === 'vector' && !isPixelOnlyVectorLayer(activeLayer);
 }
 
 /**
@@ -1471,7 +1507,7 @@ async function decodeImageDataUrlToRgba8(
  */
 export async function ensureNativeTextureUploaded(
   dataUrl: string | undefined | null,
-  kind: 'tip' | 'paper'
+  kind: 'tip' | 'paper' | 'krita'
 ): Promise<string | null> {
   if (!dataUrl || typeof dataUrl !== 'string' || !cachedNativeActive || !isTauriDesktopRuntime()) {
     return null;
@@ -1723,7 +1759,9 @@ export async function renderNativeScratchpadPreview(
   secondaryColor: string,
   strokes: NativeScratchpadStrokeInput[],
   width: number,
-  height: number
+  height: number,
+  /** Models are painted at a higher resolution than the Brush Studio shows */
+  maxSide = 1024
 ): Promise<NativeFlattenedImage | null> {
   if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   try {
@@ -1733,8 +1771,8 @@ export async function renderNativeScratchpadPreview(
       {
         brush: config,
         strokes,
-        width: Math.max(32, Math.min(1024, Math.round(width))),
-        height: Math.max(32, Math.min(1024, Math.round(height))),
+        width: Math.max(32, Math.min(maxSide, Math.round(width))),
+        height: Math.max(32, Math.min(maxSide, Math.round(height))),
       }
     );
     return decodePackedRgbaResponse(raw);
@@ -1913,7 +1951,10 @@ function mapDynamicsToNative(dyn: BrushSettings['dynamics']): Record<string, unk
     roundnessJitter: dyn?.roundnessJitter ?? 0,
     scatter: dyn?.scatter ?? 0,
     scatterBothAxes: Boolean(dyn?.scatterBothAxes),
-    count: Math.max(1, Math.min(10, Math.round(dyn?.count ?? 1))),
+    count: Math.max(1, Math.min(16, Math.round(dyn?.count ?? 1))),
+    countJitter: dyn?.countJitter ?? 0,
+    countSensor: mapSensorToNative(dyn?.countSensor),
+    scatterSensor: mapSensorToNative(dyn?.scatterSensor),
     flowJitter: dyn?.flowJitter ?? 0,
     colorJitterEnabled: Boolean(dyn?.colorJitterEnabled),
     colorJitterPerDab: dyn?.colorJitterPerStroke !== true,
@@ -1926,6 +1967,7 @@ function mapDynamicsToNative(dyn: BrushSettings['dynamics']): Record<string, unk
     saturationJitterSensor: mapSensorToNative(dyn?.saturationJitterSensor),
     luminanceJitterSensor: mapSensorToNative(dyn?.luminanceJitterSensor),
     fgBgJitterSensor: mapSensorToNative(dyn?.subColorMixSensor),
+    fgBgControl: Boolean(dyn?.foregroundBackgroundControl),
     hueShift: dyn?.hueShift ?? 0,
     saturationShift: dyn?.saturationShift ?? 0,
     luminanceShift: dyn?.brightnessShift ?? 0,
@@ -1964,6 +2006,38 @@ function mapSprayToNative(spray: BrushSettings['spray']): Record<string, unknown
   };
 }
 
+/** Krita's settings with every picture replaced by its texture key. */
+async function mapKritaToNative(spec: KritaBrushSpec | undefined): Promise<KritaBrushSpec | null> {
+  if (!spec) return null;
+  const keyOf = async (url: string) => (await ensureNativeTextureUploaded(url, 'krita')) ?? '';
+  const images: string[] = [];
+  for (const url of spec.tip.images) images.push(await keyOf(url));
+  const { texture, masking } = spec;
+  return {
+    ...spec,
+    tip: { ...spec.tip, images },
+    texture: texture && { ...texture, image: await keyOf(texture.image) },
+    masking: masking && {
+      ...masking,
+      brush: (await mapKritaToNative(masking.brush)) ?? masking.brush,
+    },
+  };
+}
+
+/** Procreate's settings with every picture replaced by its texture key. */
+async function mapProcreateToNative(spec: ProcreateBrushSpec | undefined): Promise<ProcreateBrushSpec | null> {
+  if (!spec) return null;
+  // Whole pictures are kept in the same place as Krita's.
+  const keyOf = async (url: string) => (url ? ((await ensureNativeTextureUploaded(url, 'krita')) ?? 'missing') : '');
+  const { shape, grain, dual } = spec;
+  return {
+    ...spec,
+    shape: { ...shape, image: await keyOf(shape.image) },
+    grain: grain && { ...grain, image: await keyOf(grain.image) },
+    dual: dual && { ...dual, brush: (await mapProcreateToNative(dual.brush)) ?? dual.brush },
+  };
+}
+
 /**
  * Uploads any uncached custom tips / sub-tips / dual-tips / paper texture once by content hash,
  * and constructs the full Phase 4 + Phase 5 CSP-compatible `NativeBrushConfig` payload.
@@ -1980,7 +2054,8 @@ export async function buildNativeBrushConfigPayload(
   const bg = parseCssColorToRgba(secondaryColor, [1.0, 1.0, 1.0, 1.0]);
 
   const primaryTipDataUrl = safeBs.customTipDataUrl || safeBs.customTipImage?.src;
-  const tipKey = await ensureNativeTextureUploaded(primaryTipDataUrl, 'tip');
+  // Brushes with an engine of their own bring their tips themselves.
+  const tipKey = safeBs.krita || safeBs.procreate || safeBs.mypaint ? null : await ensureNativeTextureUploaded(primaryTipDataUrl, 'tip');
 
   const subTipKeys: string[] = [];
   if (Array.isArray(safeBs.subTips) && safeBs.subTips.length > 0) {
@@ -2168,9 +2243,17 @@ export async function buildNativeBrushConfigPayload(
     brushDensity: Math.max(0.01, Math.min(1, safeBs.brushDensity ?? 1.0)),
     adjustDensityByGap: Boolean(safeBs.adjustDensityByGap),
     cspRules: Boolean(safeBs.cspRules),
+    photoshopRules: Boolean(safeBs.photoshopRules),
+    tipNoise: Boolean(safeBs.tipNoise),
+    krita: await mapKritaToNative(safeBs.krita),
+    procreate: await mapProcreateToNative(safeBs.procreate),
+    mypaint: safeBs.mypaint ?? null,
     hardness: Math.max(0, Math.min(1, safeBs.hardness ?? 0.9)),
     antiAlias: Math.max(0, Math.min(3, Math.round(safeBs.antiAlias ?? 2))),
-    spacing: Math.max(safeBs.cspRules ? 0.01 : 0.02, Math.min(4.0, safeBs.spacing || 0.1)),
+    spacing: Math.max(
+      safeBs.procreate ? 0.001 : safeBs.cspRules ? 0.01 : 0.02,
+      Math.min(safeBs.photoshopRules || safeBs.krita || safeBs.procreate ? 10 : 4, safeBs.spacing || 0.1)
+    ),
     stabilization: Math.max(0, Math.min(50, safeBs.stabilization ?? 0)),
     sharpCorners: Boolean(safeBs.sharpCorners),
     postCorrection: Math.max(0, Math.min(5, Math.round(safeBs.postCorrection ?? 0))),
@@ -2332,6 +2415,17 @@ export async function buildNativeBrushConfigPayload(
 }
 
 let nativeBrushSyncSeq = 0;
+let activeBrushSync: { args: Parameters<typeof syncNativeFullBrushConfig>; payload: string } | null = null;
+
+/**
+ * The engine keeps a limited number of brush textures, and the previews of a long brush list can
+ * push out the ones of the brush in use, which would then paint plain dabs. Uploads them again.
+ */
+export function resyncActiveBrushAfterEviction(evictedHashes: readonly string[]): void {
+  const active = activeBrushSync;
+  if (!active || !evictedHashes.some((hash) => active.payload.includes(hash))) return;
+  void syncNativeFullBrushConfig(...active.args);
+}
 
 /**
  * Uploads any uncached custom tips / sub-tips / dual-tips / paper texture once by content hash,
@@ -2355,6 +2449,10 @@ export async function syncNativeFullBrushConfig(
       isBgEraser
     );
     if (seq !== nativeBrushSyncSeq) return;
+    activeBrushSync = {
+      args: [tool, bs, primaryColor, secondaryColor, isBgEraser],
+      payload: JSON.stringify(payload),
+    };
     await setNativeFullBrush(payload);
   } catch {
     // Ignore transient IPC / malformed brush config errors during sync
@@ -3051,7 +3149,7 @@ export async function resizeNativeCanvas(params: {
   recordHistory?: boolean;
   /** What undo has to restore in the app together with the canvas */
   documentStateDelta?: DocumentStateDelta;
-  /** Layers whose text, strokes or frames move with the pixels, in the same undo step */
+  /** Layers whose text, strokes, frames or rulers move with the pixels, in the same undo step */
   movedLayers?: LayerItem[];
 }): Promise<NativeDocumentMetaSnapshot | null> {
   if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
@@ -3060,6 +3158,7 @@ export async function resizeNativeCanvas(params: {
     textData: l.textData,
     vectorStrokes: l.vectorStrokes,
     comicFrames: l.comicFrames,
+    rulers: l.rulers,
   }));
   return inVectorRasterOrder(() => {
     // Rust gets the full stroke lists, also those of failed drawings
@@ -3392,6 +3491,10 @@ export function subscribeNativePointerStat(
   return subscribeTauriEvent<NativePointerStatEvent>(EVENT_POINTER_STAT, cb);
 }
 
+export function subscribeNativeQuickShape(cb: (ev: NativeQuickShapeEvent) => void): () => void {
+  return subscribeTauriEvent<NativeQuickShapeEvent>(EVENT_QUICK_SHAPE, cb);
+}
+
 export function subscribeNativeHistory(cb: (ev: NativeHistoryEvent) => void): () => void {
   return subscribeTauriEvent<NativeHistoryEvent>(EVENT_HISTORY, cb);
 }
@@ -3400,10 +3503,39 @@ export function subscribeNativeThumbnails(cb: (ev: NativeThumbnailsEvent) => voi
   return subscribeTauriEvent<NativeThumbnailsEvent>(EVENT_THUMBNAILS, cb);
 }
 
+/** Strokes of the pen, on raster and on vector layers (those carry a `lineChange`). */
 export function subscribeNativeStrokeCommitted(
   cb: (ev: NativeStrokeCommittedEvent) => void
 ): () => void {
-  return subscribeTauriEvent<NativeStrokeCommittedEvent>(EVENT_STROKE_COMMITTED, cb);
+  const stopStrokes = subscribeTauriEvent<NativeStrokeCommittedEvent>(EVENT_STROKE_COMMITTED, cb);
+  const stopLines = subscribeTauriEvent<NativeVectorLinesChangedEvent>(
+    EVENT_VECTOR_LINES_CHANGED,
+    ({ docId, layerId, strokeId, change, entryId, history }) => {
+      if (!change) return;
+      const boxes = [...change.removed, ...change.added].map(({ stroke }) => stroke.bounds);
+      const minX = Math.floor(Math.min(...boxes.map((b) => b.minX)));
+      const minY = Math.floor(Math.min(...boxes.map((b) => b.minY)));
+      cb({
+        docId,
+        layerId,
+        strokeId,
+        history,
+        entryId: entryId ?? '',
+        dirtyRect: {
+          x: minX,
+          y: minY,
+          width: Math.ceil(Math.max(...boxes.map((b) => b.maxX))) - minX,
+          height: Math.ceil(Math.max(...boxes.map((b) => b.maxY))) - minY,
+        },
+        points: [],
+        lineChange: change,
+      });
+    }
+  );
+  return () => {
+    stopStrokes();
+    stopLines();
+  };
 }
 
 export function subscribeNativeCollabLiveStrokeStart(
@@ -3552,6 +3684,7 @@ function installEngineCrashWatcher(): void {
           uploadedBrushTextureHashes.delete(hash);
         }
       }
+      resyncActiveBrushAfterEviction(evictedHashes);
     }
   });
   subscribeTauriEvent<string>(EVENT_ENGINE_CRASHED, (message) => {
@@ -4467,6 +4600,22 @@ export async function nativeRecognizeQuickShape(
   return invokeNative<NativeQuickShapeResult>('native_recognize_quick_shape', { points });
 }
 
+/** Turns the hold detection of the native engine on or off. */
+export function setNativeQuickShapeEnabled(enabled: boolean): Promise<void> {
+  return invokeFireAndForget('native_set_quick_shape_enabled', { enabled });
+}
+
+/** Paints the held stroke `id` again along `points`. */
+export function applyNativeQuickShape(
+  id: number,
+  points: ReadonlyArray<{ x: number; y: number; isCorner?: boolean }>
+): Promise<void> {
+  return invokeFireAndForget('native_quick_shape_apply', {
+    id,
+    points: points.map((p) => [p.x, p.y, p.isCorner ? 1 : 0]),
+  });
+}
+
 export function nativeClearToolPreview(): Promise<void> {
   return invokeFireAndForget('native_clear_tool_preview');
 }
@@ -4627,16 +4776,6 @@ export async function nativeLayerHistogram(
 
 // --- 8. Vector Layer & Bézier Pen Fast Rasterization ---
 
-export interface NativeVectorStrokePath {
-  id: string;
-  points: { x: number; y: number; pressure: number; width?: number }[];
-  color: string;
-  size: number;
-  opacity?: number;
-  hardness?: number;
-  closed?: boolean;
-}
-
 let vectorRasterChain: Promise<unknown> = Promise.resolve();
 
 let rastersInOrder = 0;
@@ -4762,41 +4901,108 @@ function invokeHistoryStep(
   });
 }
 
+export interface NativeVectorEditResult {
+  /** What changed in the stroke list of the layer. */
+  change: StrokeListChange | null;
+  entryId: string | null;
+  history: NativeHistoryStateSnapshot;
+}
+
+type NativeVectorEditMode = 'preview' | 'commit' | 'silent' | 'cancel' | 'redraw';
+
+const sendVectorEdit = (edit: {
+  docId: string;
+  layerId: string;
+  mode: NativeVectorEditMode;
+  change?: StrokeListChange | null;
+  strokes?: VectorStroke[];
+  label?: string;
+}) => invokeNative<NativeVectorEditResult>('native_vector_edit', { edit });
+
 /**
- * Draws `strokes`, all strokes of a vector layer, one call after the other: an older call must not
- * finish last. Pass `edit` whenever the stroke list of the layer changed: Rust saves, undoes and
- * recovers the list together with the pixels. The change of a failed call goes with the next one.
+ * Changes the strokes of a vector layer in Rust, which paints them with their brushes and saves,
+ * undoes and recovers the list together with the pixels. `isStep: false` is for changes that others
+ * made. Calls run one after the other, and the change of a failed one goes with the next.
  */
-export async function nativeRasterizeVectorLayer(
-  layerId: string,
-  strokes: NativeVectorStrokePath[],
-  recordHistory: boolean = true,
-  docId?: string | null,
-  edit?: { before: VectorStroke[]; after: VectorStroke[] }
-): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
-  if (!isTauriDesktopRuntime()) return null;
+export async function nativeEditVectorLayer(params: {
+  docId: string | null | undefined;
+  layerId: string;
+  before: VectorStroke[];
+  after: VectorStroke[];
+  isStep?: boolean;
+  label?: string;
+}): Promise<NativeVectorEditResult | null> {
+  const { docId, layerId, after, isStep = true, label } = params;
+  if (!isTauriDesktopRuntime() || !docId) return null;
   return inVectorRasterOrder(async () => {
     const key = strokeListKey(docId, layerId);
-    const before = strokesBeforeFailure.get(key) ?? edit?.before;
+    const before = strokesBeforeFailure.get(key) ?? params.before;
     try {
-      const result = await invokeNative<{
-        modified: boolean;
-        layerId: string;
-        dirtyRect: NativeRectI32;
-      }>('native_rasterize_vector_layer', {
-        docId: docId ?? null,
-        layerId,
-        strokes,
-        strokeChange: edit && before ? strokeListChange(before, edit.after) : null,
-        recordHistory,
-      });
-      if (edit) strokesBeforeFailure.delete(key);
+      const mode = isStep ? 'commit' : 'silent';
+      const change = strokeListChange(before, after);
+      const result = await sendVectorEdit({ docId, layerId, mode, change, label });
+      strokesBeforeFailure.delete(key);
       return result;
     } catch (err) {
-      if (edit && before) strokesBeforeFailure.set(key, before);
+      strokesBeforeFailure.set(key, before);
       throw err;
     }
   }, true);
+}
+
+/** Paints every stroke of a vector layer again. `strokes` becomes the list of the layer. */
+export async function nativeRedrawVectorLayer(
+  docId: string | null | undefined,
+  layerId: string,
+  strokes?: VectorStroke[]
+): Promise<NativeVectorEditResult | null> {
+  if (!isTauriDesktopRuntime() || !docId) return null;
+  return inVectorRasterOrder(() => sendVectorEdit({ docId, layerId, mode: 'redraw', strokes }), true);
+}
+
+/**
+ * Shows a change of the strokes on the canvas without making it. `change` is against the list of
+ * the layer, not against an earlier preview; `null` takes the preview away.
+ */
+export async function nativePreviewVectorEdit(
+  docId: string,
+  layerId: string,
+  change: StrokeListChange | null
+): Promise<void> {
+  if (!isTauriDesktopRuntime()) return;
+  const mode = change ? 'preview' : 'cancel';
+  await inVectorRasterOrder(() => sendVectorEdit({ docId, layerId, mode, change }), true);
+}
+
+export function setNativeVectorEraserMode(mode: VectorEraserMode): Promise<void> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return Promise.resolve();
+  return invokeFireAndForget('native_set_vector_eraser_mode', { mode });
+}
+
+/** Stores the brush that is selected now for lines of vector layers and returns its id. */
+export async function storeNativeVectorBrush(settings: BrushSettings): Promise<string | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const config = await buildNativeBrushConfigPayload('brush', settings, '#000000', '#ffffff');
+  return invokeNative<string>('native_vector_brush_store', { config });
+}
+
+/** Files (the brush and its pictures) another computer needs to paint with a stored brush. */
+export async function nativeVectorBrushFiles(id: string): Promise<string[]> {
+  return isTauriDesktopRuntime() ? invokeNative<string[]>('native_vector_brush_files', { id }) : [];
+}
+
+export async function nativeMissingVectorBrushFiles(ids: string[]): Promise<string[]> {
+  if (!isTauriDesktopRuntime() || ids.length === 0) return [];
+  return invokeNative<string[]>('native_vector_brush_missing', { ids });
+}
+
+export async function getNativeVectorBrushFile(id: string): Promise<Uint8Array> {
+  return new Uint8Array(await invokeNative<ArrayBuffer>('native_vector_brush_file_get', { id }));
+}
+
+export async function putNativeVectorBrushFile(id: string, bytes: Uint8Array): Promise<void> {
+  const invoke = await getTauriInvoke();
+  await invoke('native_vector_brush_file_put', bytes, { headers: { 'x-id': id } });
 }
 
 export async function nativeRasterizeBezier(

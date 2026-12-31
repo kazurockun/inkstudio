@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALL_BUILTIN_BRUSHES,
   BUILTIN_BRUSHES,
@@ -32,7 +32,9 @@ import {
   useToolStore,
 } from '../../stores';
 import { scaleSprayForPreview } from '../brushPreview';
+import { PACK_BRUSHES } from '../brushPack';
 import { SHOW_DECORATION_TOOL } from '../decorationBrushes';
+import * as sutParser from '../sutParser';
 import { SubToolList } from '../../components/SubToolList';
 import { ToolStrip } from '../../components/ToolStrip';
 import type { CspBrush, DecorationCategory } from '../../types/editor';
@@ -221,6 +223,7 @@ class MiniEl extends MiniNode {
     const attrMatch = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
     const walk = (n: MiniNode) => {
       if (n instanceof MiniEl) {
+        if (n.style.display === 'none') return;
         if (attrMatch) {
           const val = n.getAttribute(attrMatch[1]);
           if (attrMatch[2] !== undefined ? val === attrMatch[2] : val !== null) {
@@ -363,7 +366,7 @@ describe('Decoration tool group (CSP-style)', () => {
     container = null;
   });
 
-  it('keeps all 61 built-in brushes across 6 categories and zero built-in decoration brushes', () => {
+  it('keeps the classic brushes, adds the brush pack, and fills all three decoration groups', () => {
     expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
       // Pen (13)
       'g-pen',
@@ -436,17 +439,23 @@ describe('Decoration tool group (CSP-style)', () => {
       'tool-eraser',
       'soft-eraser',
       'kneaded-eraser',
+      // Brush pack: listed in brushPack.ts
+      ...PACK_BRUSHES.map((b) => b.id),
     ]);
     expect(DECORATION_BRUSH_SECTIONS.map((s) => s.label)).toEqual([
       'Background',
       'Clothing',
       'Effect',
     ]);
-    expect(DECORATION_BRUSHES).toHaveLength(0);
-    expect(DEFAULT_DECORATION_PRESET_ID).toBe('');
+    expect(DECORATION_BRUSHES).toHaveLength(40);
+    for (const section of DECORATION_BRUSH_SECTIONS) {
+      expect(DECORATION_BRUSHES.some((b) => b.category === section.id), section.id).toBe(true);
+    }
+    expect(DECORATION_BRUSHES.every((b) => isDecorationPresetId(b.id))).toBe(true);
+    expect(DEFAULT_DECORATION_PRESET_ID).toBe(DECORATION_BRUSHES[0].id);
     expect(BUILTIN_BRUSHES.some((b) => isDecorationPresetId(b.id))).toBe(false);
     expect(ALL_BUILTIN_BRUSHES.length).toBe(BUILTIN_BRUSHES.length + DECORATION_BRUSHES.length);
-    for (const b of BUILTIN_BRUSHES) {
+    for (const b of ALL_BUILTIN_BRUSHES) {
       expect(getBuiltinBrushConfig(b.id)).not.toBeNull();
     }
   });
@@ -488,7 +497,7 @@ describe('Decoration tool group (CSP-style)', () => {
     expect(useToolStore.getState().activePresetId).toBe(customRoses.id);
   });
 
-  it('cycles custom Decoration subtools and groups cleanly with stepSubTool / stepSubToolGroup', () => {
+  it('cycles built-in and custom Decoration subtools and groups cleanly with stepSubTool / stepSubToolGroup', () => {
     const customBrushes = [
       makeCustomDecoBrush('inkb-deco-bg-1', 'Custom Skyline', 'deco-background'),
       makeCustomDecoBrush('inkb-deco-bg-2', 'Custom Clouds', 'deco-background'),
@@ -511,12 +520,14 @@ describe('Decoration tool group (CSP-style)', () => {
     const grp2 = stepSubToolGroup(1, customBrushes);
     expect(grp2?.groupId).toBe('deco-clothing');
     expect(useSubToolGroupStore.getState().activeDecorationTab).toBe('deco-clothing');
-    expect(useToolStore.getState().activePresetId).toBe('inkb-deco-cloth-1');
+    expect(useToolStore.getState().activePresetId).toBe('deco-lace');
+    activateSubToolPreset('inkb-deco-cloth-1', customBrushes);
+    expect(useSubToolGroupStore.getState().activeDecorationTab).toBe('deco-clothing');
 
     const grp3 = activateSubToolGroup('deco-effect', customBrushes);
     expect(grp3?.groupName).toBe('Effect');
     expect(useToolStore.getState().tool).toBe('decoration');
-    expect(useToolStore.getState().activePresetId).toBe('inkb-deco-fx-1');
+    expect(useToolStore.getState().activePresetId).toBe('deco-sparkles');
   });
 
   it('registers Decoration tool and custom decoration brushes in ShortcutManager and Quick Brushes', async () => {
@@ -536,7 +547,7 @@ describe('Decoration tool group (CSP-style)', () => {
     expect(useToolStore.getState().activePresetId).toBe(customCherry.id);
   });
 
-  it('renders Decoration button in ToolStrip and Decoration-scoped tabs/empty state/custom brushes in SubToolList', () => {
+  it('renders Decoration button in ToolStrip and Decoration-scoped tabs/built-in and custom brushes in SubToolList', () => {
     const body = (document as unknown as { body: MiniEl }).body;
     container = document.createElement('div') as unknown as MiniEl;
     body.appendChild(container);
@@ -578,7 +589,9 @@ describe('Decoration tool group (CSP-style)', () => {
     expect(container.querySelector('[data-testid="subtool-group-tab-deco-background"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="subtool-group-tab-deco-clothing"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="subtool-group-tab-deco-effect"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="subtool-decoration-empty-state"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="subtool-decoration-empty-state"]')).toBeNull();
+    expect(container.querySelector('[data-testid="subtool-row-deco-grass"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="subtool-row-g-pen"]')).toBeNull();
 
     // Render with custom decoration brushes assigned to categories
     act(() => {
@@ -639,6 +652,25 @@ describe('Decoration tool group (CSP-style)', () => {
     subToolGroupStoreActions.reloadFromStorage();
     expect(useSubToolGroupStore.getState().groups[0].toolScope).toBe('decoration');
     expect(useSubToolGroupStore.getState().activeDecorationTab).toBe(createdGroups[0].id);
+  });
+
+  it('imports a Clip Studio eraser into the Eraser section while Decoration is open', async () => {
+    const rubber: CspBrush = { ...makeCustomDecoBrush('sut-rubber', 'Rubber', 'deco-effect'), category: 'eraser' };
+    vi.spyOn(sutParser, 'parseSutFile').mockResolvedValue(rubber);
+    act(() => toolStoreActions.selectTool('decoration'));
+    container = document.createElement('div') as unknown as MiniEl;
+    (document as unknown as { body: MiniEl }).body.appendChild(container);
+    root = createRoot(container as unknown as Element);
+    act(() => root!.render(<SubToolList customBrushes={[]} setCustomBrushes={() => {}} />));
+    const input = container.querySelector('[data-testid="subtool-import-file-input"]')!;
+    const propsKey = Object.keys(input).find((key) => key.startsWith('__reactProps$'))!;
+    const { onChange } = (input as unknown as Record<string, { onChange: (e: unknown) => void }>)[propsKey];
+    await act(async () => {
+      onChange({ target: { files: [new File(['x'], 'Rubber.sut')], value: 'Rubber.sut' } });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(useToolStore.getState()).toMatchObject({ tool: 'eraser', activeEraserPresetId: rubber.id });
+    expect(useSubToolGroupStore.getState().brushGroupOverrides[rubber.id]).toBe('eraser');
   });
 
   it('routes canvas pointerDown/Move/Up to the brush stroke engine when Decoration tool is active', () => {

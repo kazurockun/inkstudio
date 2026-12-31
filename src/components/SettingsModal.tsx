@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useExtraCommandStore } from '../stores/useExtraCommandStore';
 import { version as APP_VERSION } from '../../package.json';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
 import {
@@ -9,6 +10,12 @@ import {
   MIN_INTERFACE_SCALE,
   clampInterfaceScale,
 } from '../utils/interfaceScale';
+import {
+  DEFAULT_ICON_SCALE,
+  ICON_SCALE_STEP,
+  MAX_ICON_SCALE,
+  MIN_ICON_SCALE,
+} from '../utils/iconScale';
 import {
   X,
   Palette,
@@ -56,6 +63,7 @@ import {
   DEFAULT_MODIFIER_KEY_SETTINGS,
   DEFAULT_QUICK_PALETTE_CONFIG,
   DEFAULT_TOUCH_GESTURE_SETTINGS,
+  LengthUnit,
   ModifierAction,
   ModifierKeySettings,
   ModifierKeySlot,
@@ -72,7 +80,7 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
   switchLookPreset,
 } from '../types/appearance';
-import { uiStoreActions } from '../stores';
+import { uiStoreActions, useWorkspaceStore, workspaceStoreActions } from '../stores';
 import { LookPresetCard } from './AppearanceStudioDrawer';
 import { DesignPicker } from './DesignPicker';
 import { CanvasColorMode, CspBrush } from '../types/editor';
@@ -218,6 +226,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { t, tc, td, lang } = useI18n();
   const [activeTab, setActiveTab] = useState<SettingsTab>('appearance');
+  const statusBarModules = useWorkspaceStore((s) => s.statusBarModules);
   const [localSettings, setLocalSettings] = useState<AppSettings>(() => ({
     ...DEFAULT_APP_SETTINGS,
     ...settings,
@@ -245,6 +254,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [recordWithOsModifier, setRecordWithOsModifier] = useState<boolean>(false);
   const [customBrushes, setCustomBrushes] = useState<CspBrush[]>(() => getCachedCustomBrushes());
   const customSubToolGroups = useSubToolGroupStore((s) => s.groups);
+  const extraCommands = useExtraCommandStore((s) => s.commands);
   const [pendingConflict, setPendingConflict] = useState<{
     commandId: string;
     shortcut: string;
@@ -255,8 +265,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const osKeyLabel = getOsModifierDisplayName(shortcutPlatform);
 
   const allCommands = useMemo(
-    () => [...DEFAULT_COMMANDS, ...buildSubToolShortcutCommands(customBrushes, customSubToolGroups)],
-    [customBrushes, customSubToolGroups, lang]
+    () => [
+      ...DEFAULT_COMMANDS,
+      ...extraCommands,
+      ...buildSubToolShortcutCommands(customBrushes, customSubToolGroups),
+    ],
+    [customBrushes, customSubToolGroups, extraCommands, lang]
   );
 
   useEffect(() => {
@@ -476,6 +490,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         actionIds: [...DEFAULT_QUICK_PALETTE_CONFIG.actionIds],
       },
     };
+    workspaceStoreActions.setStatusBarModule('cursorCoords', true);
+    workspaceStoreActions.setStatusBarModule('pressureMeter', true);
     setLocalSettings(fresh);
     setDraftInterfaceScale(DEFAULT_INTERFACE_SCALE);
     setInterfaceScaleInput(String(DEFAULT_INTERFACE_SCALE));
@@ -907,6 +923,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <DesignPicker
                   appearance={localSettings.appearance ?? DEFAULT_APPEARANCE_CONFIG}
                   onReplace={(next) => handleChange('appearance', next)}
+                  showSizeStrip={localSettings.showBrushSizeStrip}
+                  onShowSizeStripChange={(show) => handleChange('showBrushSizeStrip', show)}
                   testIdPrefix="settings"
                 />
 
@@ -1095,6 +1113,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })}
                     </div>
                   </div>
+
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <h3 className="text-xs font-medium text-ui-primary">{t('Icon Size')}</h3>
+                      <p className="text-[11px] text-ui-muted">
+                        {t('Makes only the icons bigger, text and panels keep their size')}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="range"
+                        data-testid="settings-icon-scale-slider"
+                        aria-label={t('Icon Size')}
+                        min={MIN_ICON_SCALE}
+                        max={MAX_ICON_SCALE}
+                        step={ICON_SCALE_STEP}
+                        value={localSettings.iconScale}
+                        onChange={(e) => handleChange('iconScale', Number(e.target.value))}
+                        className="w-36"
+                      />
+                      <span className="w-9 text-right font-ui-mono tabular-nums text-[11px] text-ui-primary">
+                        {localSettings.iconScale}%
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="settings-icon-scale-reset"
+                        disabled={localSettings.iconScale === DEFAULT_ICON_SCALE}
+                        onClick={() => handleChange('iconScale', DEFAULT_ICON_SCALE)}
+                        className="h-6 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                      >
+                        {t('Reset')}
+                      </button>
+                    </div>
+                  </div>
                 </section>
 
                 <section className="space-y-2">
@@ -1137,16 +1189,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="text-xs text-ui-primary">{t('Cursor Coordinates')}</span>
                       <input
                         type="checkbox"
-                        checked={localSettings.showCursorCoordinates}
-                        onChange={(e) => handleChange('showCursorCoordinates', e.target.checked)}
+                        checked={localSettings.showCursorCoordinates && statusBarModules.cursorCoords}
+                        onChange={(e) => {
+                          workspaceStoreActions.setStatusBarModule('cursorCoords', e.target.checked);
+                          handleChange('showCursorCoordinates', e.target.checked);
+                        }}
                       />
                     </label>
                     <label className="flex items-center justify-between py-1 cursor-pointer">
                       <span className="text-xs text-ui-primary">{t('Stylus Pressure Readout')}</span>
                       <input
                         type="checkbox"
-                        checked={localSettings.showPressureInStatusBar}
-                        onChange={(e) => handleChange('showPressureInStatusBar', e.target.checked)}
+                        checked={localSettings.showPressureInStatusBar && statusBarModules.pressureMeter}
+                        onChange={(e) => {
+                          workspaceStoreActions.setStatusBarModule('pressureMeter', e.target.checked);
+                          handleChange('showPressureInStatusBar', e.target.checked);
+                        }}
                       />
                     </label>
                   </div>
@@ -1247,6 +1305,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {activeTab === 'canvas' && (
               <>
+                <section className="space-y-2">
+                  <h3 className="text-xs font-medium text-ui-primary">{t('Units')}</h3>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(['px', 'mm'] as LengthUnit[]).map((unit) => (
+                      <button
+                        key={unit}
+                        type="button"
+                        data-testid={`settings-length-unit-${unit}`}
+                        aria-pressed={localSettings.lengthUnit === unit}
+                        onClick={() => handleChange('lengthUnit', unit)}
+                        className={`py-1.5 rounded-ui-sm border text-xs cursor-pointer transition-colors ${
+                          localSettings.lengthUnit === unit
+                            ? 'bg-ui-active border-ui-accent text-ui-primary'
+                            : 'bg-ui-input border-ui-default text-ui-muted hover:text-ui-primary'
+                        }`}
+                      >
+                        {unit === 'px' ? t('Pixels (px)') : t('Millimeters (mm)')}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10.5px] text-ui-muted">
+                    {t('Brush sizes, canvas size and cursor position, from the resolution of the canvas')}
+                  </p>
+                </section>
+
                 <section className="space-y-2">
                   <h3 className="text-xs font-medium text-ui-primary">{t('Default Dimensions')}</h3>
                   <div className="grid grid-cols-2 gap-2.5">
@@ -1549,8 +1632,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) => handleChange('smoothingEnabled', e.target.checked)}
                     />
                   </label>
-                  {/* QuickShape toggle hidden: hold-to-snap is not wired to the native brush
-                      path yet, so the switch changed nothing. Restore it with the feature. */}
+                  <label className="flex items-start justify-between gap-3 py-1.5 pt-2 mt-1 border-t border-ui-subtle cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-xs text-ui-primary">
+                        {t('QuickShape (Hold Pen to Snap Shape)')}
+                      </div>
+                      <p className="text-[10px] text-ui-muted leading-relaxed mt-0.5">
+                        {t('Hold the stylus still (~350 ms) at the end of a freehand stroke to snap it into a smooth line, arc, circle, ellipse, triangle, or rectangle, then drag handles or corners before lifting.')}
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="settings-quick-shape-toggle"
+                      className="mt-0.5 shrink-0"
+                      checked={Boolean(localSettings.quickShapeEnabled)}
+                      onChange={(e) => handleChange('quickShapeEnabled', e.target.checked)}
+                    />
+                  </label>
                 </section>
 
                 <section className="space-y-2">
@@ -1994,10 +2092,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                     {td(cmd.groupBadge)}
                                   </span>
                                 )}
-                                {cmd.springLoaded && (
+                                {(cmd.springLoaded || cmd.holdAction) && (
                                   <span
                                     className="text-[9px] px-1.5 py-0.5 rounded-ui-xs bg-ui-accent-subtle text-ui-accent"
-                                    title={t('Hold key > 250ms to temporarily activate and revert on release')}
+                                    title={
+                                      cmd.holdAction
+                                        ? td(cmd.description)
+                                        : t('Hold key > 250ms to temporarily activate and revert on release')
+                                    }
                                   >
                                     {t('Hold')}
                                   </span>
@@ -2147,7 +2249,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {t('Quick Palette')}
                     </div>
                     <div className="text-[10px] text-ui-muted">
-                      {t('Customize the colors, sliders, and quick action buttons shown in the floating Quick Palette popover')}
+                      {t('Customize the brushes, colors, sliders, and quick action buttons shown in the floating Quick Palette popover')}
                     </div>
                   </div>
                   <QuickPaletteEditor

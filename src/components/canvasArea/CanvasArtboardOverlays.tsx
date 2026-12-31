@@ -1,7 +1,9 @@
 import React from 'react';
+import { useLengthFormat } from '../../utils/lengthUnit';
 import { buildShapeSvgPaths, isOpenShape, resolveShapeFillColor } from '../../utils/shapeEngine';
 import { SelectionOverlay } from '../SelectionOverlay';
 import { GradientOverlay } from '../GradientOverlay';
+import { LineEditOverlay } from '../LineEditOverlay';
 import { PenPathOverlay } from '../PenPathOverlay';
 import { FrameEditOverlay } from '../FrameEditOverlay';
 import { QuickShapeOverlay } from '../QuickShapeOverlay';
@@ -11,6 +13,7 @@ import { LayerMotionOverlay } from '../LayerMotionOverlay';
 import { FillAreaOverlay } from './FillAreaOverlay';
 import { RemotePeerCursorsOverlay } from './RemotePeerCursorsOverlay';
 import { CanvasAreaProps, formatArtboardTransform } from './types';
+import { useHeldCanvasAction } from '../../utils/heldCanvasAction';
 
 const LazyTransformOverlay = React.lazy(() =>
   import('../TransformOverlay').then((m) => ({ default: m.TransformOverlay }))
@@ -41,6 +44,7 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
   liveFlipX,
   liveFlipY,
 }) => {
+  const length = useLengthFormat();
   const {
     dimensions,
     peers = [],
@@ -104,6 +108,7 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
     perspectiveRuler = null,
     onUpdatePerspectiveRuler,
   } = canvasProps;
+  const isCanvasKeyHeld = useHeldCanvasAction() !== 'none';
 
   return (
     <div
@@ -326,8 +331,8 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
         const dashArray = s.dashed ? `${Math.max(1, s.dashLength)} ${Math.max(1, s.dashGap)}` : undefined;
         const invZoom = 1 / Math.max(0.05, liveZoom);
         const readoutText = open
-          ? `${Math.round(geom.length)}px · ${Math.round(geom.angleDeg)}°`
-          : `${Math.round(geom.width)} × ${Math.round(geom.height)}px`;
+          ? `${length.format(Math.round(geom.length))} · ${Math.round(geom.angleDeg)}°`
+          : `${length.toUnit(Math.round(geom.width))} × ${length.format(Math.round(geom.height))}`;
         return (
           <>
             <svg
@@ -668,6 +673,8 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
           );
         })()}
 
+      {tool === 'edit-lines' && <LineEditOverlay dimensions={dimensions} zoom={liveZoom} />}
+
       {/* True Cubic Bézier Pen Tool Interactive Overlay */}
       {penSession && penSettings && (
         <PenPathOverlay
@@ -698,7 +705,7 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
             flipX={liveFlipX}
             flipY={liveFlipY}
             activeTool={tool}
-            isSpaceDown={canvasProps.isSpaceDown}
+            isSpaceDown={canvasProps.isSpaceDown || isCanvasKeyHeld}
             isOpen={is3DLayerOpen}
             initialFile={initial3DFile}
             onClose={onClose3DLayer}

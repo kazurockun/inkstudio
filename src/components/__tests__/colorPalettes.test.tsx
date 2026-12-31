@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ColorSetsPanel } from '../ColorSetsPanel';
 import { ColorHistoryPanel } from '../ColorHistoryPanel';
 import { ColorPanel } from '../ColorPanel';
+import { hexToOklch } from '../../utils/themeEngine';
 import { renderPanelIcon } from '../DockWorkspace';
 import {
   COLOR_HISTORY_STORAGE_KEY,
@@ -447,22 +448,27 @@ describe('Color Palette Ecosystem Upgrade', () => {
     }
   });
 
-  it('ColorSetsPanel switches column width across 1..8, adds/removes swatches, creates/switches sets, and updates primary color', () => {
+  it('ColorSetsPanel switches column width across 1..20, adds/removes swatches, creates/switches sets, and updates primary color', () => {
     act(() => {
       root = createRoot(dom.container as unknown as Element);
       root.render(<ColorSetsPanel colorMode="color" containerWidth={224} />);
     });
 
-    // Ships with 4 curated artist sets by default
-    expect(useColorSetsStore.getState().sets.length).toBe(4);
+    // Ships with 5 curated artist sets by default
+    expect(useColorSetsStore.getState().sets.length).toBe(5);
 
-    // Switch column width cleanly across 1..8
+    // Switch column width cleanly across 1..20
     const colSelect = dom.container.findByAttr('data-testid', 'color-sets-columns-select');
+    expect(SWATCH_COLUMN_OPTIONS.length).toBe(20);
     for (const colCount of SWATCH_COLUMN_OPTIONS) {
       triggerChange(colSelect, String(colCount));
       const grid = dom.container.findByAttr('data-testid', 'color-sets-grid');
       expect(grid?.getAttribute('data-columns')).toBe(String(colCount));
-      expect(grid?.style.gridTemplateColumns).toBe(`repeat(${colCount}, minmax(0, 1fr))`);
+      expect(grid?.style.gridTemplateColumns).toBe(
+        colCount <= 8
+          ? `repeat(${colCount}, minmax(0, 1fr))`
+          : `repeat(auto-fill, minmax(max(10px, calc(100% / ${colCount} - 0.01px)), 1fr))`
+      );
       expect(useColorSetsStore.getState().setsColumns).toBe(colCount);
     }
 
@@ -570,7 +576,7 @@ describe('Color Palette Ecosystem Upgrade', () => {
     expect(localStorage.getItem(COLOR_SETS_STORAGE_KEY)).toBeTruthy();
   });
 
-  it('ColorHistoryPanel deduplicates newest-first history, persists across reload, switches columns 1..8 independently, and adds to active Color Set', () => {
+  it('ColorHistoryPanel deduplicates newest-first history, persists across reload, switches columns 1..20 independently, and adds to active Color Set', () => {
     toolStoreActions.clearRecentColors();
     toolStoreActions.setPrimaryColor('#AA1122', true, 'color');
     toolStoreActions.setPrimaryColor('#22bb44', true, 'color');
@@ -605,13 +611,17 @@ describe('Color Palette Ecosystem Upgrade', () => {
       root.render(<ColorHistoryPanel colorMode="color" containerWidth={224} />);
     });
 
-    // Switch history columns across all 1..8 independently of Color Sets columns
+    // Switch history columns across all 1..20 independently of Color Sets columns
     const histColSelect = dom.container.findByAttr('data-testid', 'color-history-columns-select');
     for (const colCount of SWATCH_COLUMN_OPTIONS) {
       triggerChange(histColSelect, String(colCount));
       const grid = dom.container.findByAttr('data-testid', 'color-history-grid');
       expect(grid?.getAttribute('data-columns')).toBe(String(colCount));
-      expect(grid?.style.gridTemplateColumns).toBe(`repeat(${colCount}, minmax(0, 1fr))`);
+      expect(grid?.style.gridTemplateColumns).toBe(
+        colCount <= 8
+          ? `repeat(${colCount}, minmax(0, 1fr))`
+          : `repeat(auto-fill, minmax(max(10px, calc(100% / ${colCount} - 0.01px)), 1fr))`
+      );
       expect(useColorSetsStore.getState().historyColumns).toBe(colCount);
       // Color Sets column setting remains completely untouched
       expect(useColorSetsStore.getState().setsColumns).toBe(5);
@@ -664,6 +674,49 @@ describe('Color Palette Ecosystem Upgrade', () => {
     expect(notice()?.textContent).toBe('Grayscale: shades of gray only');
     render('color');
     expect(notice()).toBeNull();
+  });
+
+  it('ColorPanel opens the OKLCH disc from its own button and picks colors on it', () => {
+    const onPrimaryColorChange = vi.fn();
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <ColorPanel
+          primaryColor="#808080"
+          secondaryColor="#ffffff"
+          onPrimaryColorChange={onPrimaryColorChange}
+          onSecondaryColorChange={vi.fn()}
+          onSwapColors={vi.fn()}
+          colorMode="color"
+        />
+      );
+    });
+    expect(dom.container.findByAttr('data-testid', 'oklch-disc')).toBeNull();
+    triggerClick(dom.container.findByAttr('data-testid', 'color-panel-tab-oklch'));
+    expect(dom.container.findByAttr('data-testid', 'oklch-disc')).not.toBeNull();
+    expect(localStorage.getItem('ink_color_tab')).toBe('oklch');
+
+    const canvas = dom.container.findByAttr('data-testid', 'oklch-disc-canvas')!;
+    const props = getReactProps(canvas)!;
+    const rect = canvas.getBoundingClientRect();
+    const pointer = (x: number, y: number) => ({
+      button: 0,
+      pointerId: 1,
+      clientX: rect.left + x,
+      clientY: rect.top + y,
+      shiftKey: false,
+      currentTarget: canvas,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    });
+    // Right of the center is green, and the lightness of the gray stays
+    act(() => props.onPointerDown(pointer(120, 70)));
+    act(() => props.onPointerUp(pointer(120, 70)));
+    const [hex, commit] = onPrimaryColorChange.mock.lastCall!;
+    expect(commit).toBe(true);
+    const color = hexToOklch(hex)!;
+    expect(color.l).toBeCloseTo(hexToOklch('#808080')!.l, 2);
+    expect(color.c).toBeGreaterThan(0.04);
   });
 
   it('ColorPanel toggles inline sliders below Color Wheel and opens/selects from inline Color History dropdown next to hex input', () => {

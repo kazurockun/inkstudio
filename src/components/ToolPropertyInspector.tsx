@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Move,
   Scaling,
   Maximize2,
   Minimize2,
@@ -66,6 +67,7 @@ import {
   formatBrushSize,
   getRetouchStrengthLabel,
 } from '../utils/toolParams';
+import { useLengthFormat } from '../utils/lengthUnit';
 import { TEXT_QUICK_COLORS } from '../utils/textSettings';
 import {
   GRADIENT_PRESETS,
@@ -101,6 +103,7 @@ import {
   uiStoreActions,
 } from '../stores';
 import { PigmentBlendControl } from './PigmentBlendControl';
+import { LineToolPanel, VectorEraserOption } from './LineToolPanel';
 import { PenPressurePanel } from './PenPressurePanel';
 import { SelectionModeControl } from './SelectionModeControl';
 import { TATE_CHU_YOKO_HINT, TateChuYokoControl } from './TateChuYokoControl';
@@ -125,6 +128,7 @@ import { EYEDROPPER_AREA_OPTIONS, useEyedropperOptions } from '../hooks/useEyedr
 import { localizeCspImportWarning } from '../utils/cspImportWarnings';
 
 interface CompactSliderProps {
+  isLength?: boolean;
   label: string;
   valueLabel: string;
   min: number;
@@ -178,6 +182,7 @@ const CompactSlider: React.FC<CompactSliderProps> = ({
   unit: unitProp,
   variant,
   logarithmic,
+  isLength,
   value,
   onChange,
 }) => {
@@ -193,6 +198,7 @@ const CompactSlider: React.FC<CompactSliderProps> = ({
       defaultValue={defaultValue}
       variant={resolvedVariant}
       logarithmic={logarithmic}
+      isLength={isLength}
       unit={unit}
       value={value}
       formatValue={(v) =>
@@ -335,6 +341,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     onInvertSelection,
   }) => {
     const { t, tc, td } = useI18n();
+    const length = useLengthFormat();
     const currentTool = useToolStore((s) => s.tool);
     const brushSettings = useToolStore((s) => s.brushSettings);
     const fillSettings = useToolStore((s) => s.fillSettings);
@@ -362,8 +369,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     const appearance = useUiStore((s) => s.appSettings.appearance);
 
     const resolvedTheme = useMemo(() => resolveAppearanceTokens(appearance), [appearance]);
+    const previewHeight = appearance.design === 'simplified' ? 64 : 32;
     const previewStrokeColor = resolvedTheme.tokens['--ui-text-primary'];
     const previewBgColor = resolvedTheme.tokens['--ui-bg-input'];
+    const previewEraseGrey = resolvedTheme.tokens['--ui-text-muted'];
 
     const [openAccordion, setOpenAccordion] = useState<InspectorAccordionId | null>(null);
     const [warningsExpanded, setWarningsExpanded] = useState<boolean>(false);
@@ -384,8 +393,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       if (isHidden || !isBrushOrEraser) return;
       const canvas = previewCanvasRef.current;
       if (!canvas) return;
-      const cssWidth = Math.max(96, width - 16);
-      const cssHeight = 32;
+      const cssWidth = Math.max(40, width - 16);
+      const cssHeight = previewHeight;
       let loadListenerCleanup: (() => void) | null = null;
       const drawPreview = () => {
         const resolvedTip = resolveBrushTipImage(brushSettings);
@@ -428,7 +437,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             color: previewStrokeColor,
             secondaryColor: secondaryColor || brushSettings.secondaryColor || '#60a5fa',
             backgroundColor: previewBgColor,
-            tool: currentTool === 'eraser' ? 'eraser' : 'brush',
+            tool: 'brush',
             customTipDataUrl: brushSettings.customTipDataUrl,
             customTipImage: resolvedTip,
             customTipAngle: brushSettings.customTipAngle,
@@ -449,6 +458,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             brushCombineMode: brushSettings.brushCombineMode,
             adjustDensityByGap: brushSettings.adjustDensityByGap,
             cspRules: brushSettings.cspRules,
+            photoshopRules: brushSettings.photoshopRules,
+            tipNoise: brushSettings.tipNoise,
+            krita: brushSettings.krita,
+            procreate: brushSettings.procreate,
+            mypaint: brushSettings.mypaint,
             antiAlias: brushSettings.antiAlias,
             pressureCurve: brushSettings.pressureCurve,
             pressureCurveGamma: brushSettings.pressureCurveGamma,
@@ -513,6 +527,15 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             watercolor: brushSettings.watercolor,
             surfaceTextureId: brushSettings.surfaceTextureId,
             grainMappingMode: brushSettings.grainMappingMode,
+            // Drawn as "erasing" a grey layer; both renderers would otherwise recolour an eraser
+            ...(currentTool === 'eraser' && {
+              color: previewBgColor,
+              secondaryColor: previewBgColor,
+              backgroundColor: previewEraseGrey,
+              brushCombineMode: 'normal' as const,
+              isColorTip: false,
+              isDualToneTip: false,
+            }),
           },
           true
         );
@@ -527,11 +550,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       isHidden,
       isBrushOrEraser,
       width,
+      previewHeight,
       currentTool,
       brushSettings,
       secondaryColor,
       previewStrokeColor,
       previewBgColor,
+      previewEraseGrey,
       nativeCanvasActive,
     ]);
 
@@ -676,7 +701,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
           isEasyFill || method === 'enclose-and-fill' || method === 'paint-unfilled';
         const smartReferMode = fillSettings.smartReferMode ?? 'refer-reference';
         const encloseTarget = fillSettings.encloseTarget ?? 'all-enclosed';
-        const fillBrushSize = Math.max(2, Math.min(300, Math.round(fillSettings.brushSize ?? 24)));
+        const fillBrushSize = Math.max(2, Math.min(300, fillSettings.brushSize ?? 24));
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
             <div className="text-[11px] font-medium text-ui-primary">
@@ -783,7 +808,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   <CompactSlider
                     label={t('Brush Size')}
                     {...TOOL_SLIDERS.fillBrushSize}
-                    valueLabel={`${fillBrushSize}px`}
+                    valueLabel={length.format(fillBrushSize)}
                     value={fillBrushSize}
                     onChange={(v) => toolStoreActions.updateFillSettings({ brushSize: v })}
                   />
@@ -1396,7 +1421,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <CompactSlider
               label={t('Size')}
               {...TOOL_SLIDERS.retouchSize}
-              valueLabel={`${retouchSettings.size}px`}
+              valueLabel={length.format(retouchSettings.size)}
               value={retouchSettings.size}
               onChange={(v) => toolStoreActions.updateRetouchSettings({ size: v })}
             />
@@ -1548,6 +1573,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         );
       }
 
+      if (currentTool === 'edit-lines') return <LineToolPanel />;
+
       if (currentTool === 'pen') {
         return (
           <div className="p-2 space-y-3 overflow-y-auto flex-1">
@@ -1568,7 +1595,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <CompactSlider
               label={t('Stroke Width')}
               {...TOOL_SLIDERS.penStrokeWidth}
-              valueLabel={`${penSettings.strokeWidth}px`}
+              valueLabel={length.format(penSettings.strokeWidth)}
               value={penSettings.strokeWidth}
               onChange={(v) => toolStoreActions.updatePenSettings({ strokeWidth: v })}
             />
@@ -1746,7 +1773,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               <CompactSlider
                 label={tc('shapeDrawMode', 'Stroke')}
                 {...TOOL_SLIDERS.shapeStrokeWidth}
-                valueLabel={`${shapeSettings.strokeWidth}px`}
+                valueLabel={length.format(shapeSettings.strokeWidth)}
                 value={shapeSettings.strokeWidth}
                 onChange={(v) => toolStoreActions.updateShapeSettings({ strokeWidth: v })}
               />
@@ -1951,7 +1978,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <CompactSlider
               label={t('Size')}
               {...TOOL_SLIDERS.liquifySize}
-              valueLabel={`${liquifySettings.size ?? 80}px`}
+              valueLabel={length.format(liquifySettings.size ?? 80)}
               value={liquifySettings.size ?? 80}
               onChange={(v) => toolStoreActions.updateLiquifySettings({ size: v })}
             />
@@ -2457,6 +2484,21 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         );
       }
 
+      if (currentTool === 'move') {
+        return (
+          <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-ui-primary">
+              <Move className="w-3.5 h-3.5 text-ui-accent" />
+              <span>{t('Move Tool')}</span>
+            </div>
+            <FreeTransformButton onClick={onTransformSelection} />
+            <p className="text-[10px] text-ui-muted leading-relaxed">
+              {t('Drag to move the layer, or only the selected pixels · Shift: straight line · Esc: put back')}
+            </p>
+          </div>
+        );
+      }
+
       if (currentTool === 'transform') {
         return (
           <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1">
@@ -2566,7 +2608,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <div className="space-y-2.5">
                   <CompactSlider
                     label={t('Border Width')}
-                    valueLabel={`${selectedFramePanel.borderWidth}px`}
+                    isLength
+                    valueLabel={length.format(selectedFramePanel.borderWidth)}
                     min={0}
                     max={100}
                     value={selectedFramePanel.borderWidth}
@@ -2690,7 +2733,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <CompactSlider
                   label={t('Border Width')}
                   {...TOOL_SLIDERS.frameThickness}
-                  valueLabel={`${frameSettings.thickness ?? 4}px`}
+                  valueLabel={length.format(frameSettings.thickness ?? 4)}
                   value={frameSettings.thickness ?? 4}
                   onChange={(v) => toolStoreActions.updateFrameSettings({ thickness: v })}
                 />
@@ -2785,7 +2828,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       <>
         {/* Live S-Curve Stroke Preview + Quick Size/Opacity Bar */}
         <div className="shrink-0 bg-ui-header border-t border-ui-subtle px-2 py-1.5 space-y-1.5">
-          <div className="flex items-center gap-1">
+          <div data-brush-stroke-preview className="flex items-center gap-1">
             <canvas ref={previewCanvasRef} className="flex-1 h-8 rounded-ui-sm bg-ui-input block min-w-0" />
             <button
               type="button"
@@ -2838,9 +2881,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             formatValue={formatBrushSize}
             value={brushSettings.size}
             onChange={(v) => handleUpdateBrushSettings({ size: v })}
-            title={t('Brush Size ([ / ]): {size}px', {
-              size: brushSettings.size < 10 ? brushSettings.size.toFixed(1) : Math.round(brushSettings.size),
-            })}
+            title={t('Brush Size ([ / ]): {size}', { size: length.format(brushSettings.size) })}
           />
           <ScrubSlider
             label={t('Opacity')}
@@ -2888,6 +2929,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               data-testid="tool-property-transparent-toggle"
             />
           )}
+          {currentTool === 'eraser' && <VectorEraserOption />}
           {currentTool === 'eraser' && (
             <button
               type="button"
@@ -2993,7 +3035,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <ScrubSlider
               label={t('Thickness')}
-              {...TOOL_SLIDERS.frameThickness}
+              min={1}
+              max={100}
+              step={1}
+              defaultValue={100}
+              unit="%"
               value={Math.round((brushSettings.thickness ?? 1.0) * 100)}
               onChange={(v) => handleUpdateBrushSettings({ thickness: v / 100 })}
             />
@@ -3049,6 +3095,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(checked) =>
                 handleUpdateBrushSettings({ rotateCursor: checked })
               }
+            />
+            <ToggleSwitch
+              size="xs"
+              data-testid="brush-hide-cursor-toggle"
+              label={t('Hide cursor')}
+              title={t('Show no cursor over the canvas with this brush. Useful on screen tablets')}
+              checked={Boolean(brushSettings.hideCursor)}
+              onChange={(checked) => handleUpdateBrushSettings({ hideCursor: checked })}
             />
             <div className="grid grid-cols-2 gap-1.5">
               <div className="space-y-0.5">

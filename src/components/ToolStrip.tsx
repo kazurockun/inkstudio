@@ -9,6 +9,7 @@ import {
   PaintRoller,
   Type,
   Frame,
+  Move,
   Scaling,
   Pipette,
   MousePointer2,
@@ -19,6 +20,7 @@ import {
   Feather,
   Box,
   Sparkles,
+  Spline,
 } from '../icons';
 import { ToolType, isSelectionTool } from '../types/editor';
 import { FINGER_ASSIGNABLE_TOOLS } from '../types/touch';
@@ -49,8 +51,8 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
     const currentTool = useToolStore((s) => s.tool);
     const lastSelectionTool = useToolStore((s) => s.lastSelectionTool);
     const selectionTool = isSelectionTool(currentTool) ? currentTool : lastSelectionTool;
-    const primaryColor = useToolStore((s) => s.primaryColor);
-    const secondaryColor = useToolStore((s) => s.secondaryColor);
+    const primaryColor = useToolStore((s) => s.pickedPrimaryColor);
+    const secondaryColor = useToolStore((s) => s.pickedSecondaryColor);
     const isTransparentColor = useToolStore((s) => s.isTransparentColor);
     const isHidden = useUiStore((s) => s.isLeftPanelHidden);
     const touchGestures = useUiStore((s) => s.appSettings.touchGestures);
@@ -112,6 +114,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
         icon: <Droplets className="w-3.5 h-3.5" />,
         dividerAfter: true,
       },
+      { id: 'move', label: t('Move (V)'), icon: <Move className="w-3.5 h-3.5" /> },
       {
         id: 'transform',
         label: t('Transform (Ctrl+T)'),
@@ -132,6 +135,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
       { id: 'gradient', label: t('Gradient: Linear / Radial / Mesh (Shift+G)'), icon: <Blend className="w-3.5 h-3.5" /> },
       { id: 'shape', label: t('Shapes (U)'), icon: <Shapes className="w-3.5 h-3.5" /> },
       { id: 'pen', label: t('Bézier Pen (P)'), icon: <Feather className="w-3.5 h-3.5" /> },
+      { id: 'edit-lines', label: t('Edit Lines'), icon: <Spline className="w-3.5 h-3.5" /> },
       { id: 'object', label: t('Object'), icon: <MousePointer2 className="w-3.5 h-3.5" /> },
       { id: 'text', label: t('Text (T)'), icon: <Type className="w-3.5 h-3.5" /> },
       { id: 'frame', label: t('Frame Border (F)'), icon: <Frame className="w-3.5 h-3.5" /> },
@@ -174,6 +178,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
                 <button
                   type="button"
                   data-testid={`toolstrip-${item.testId ?? item.id}-btn`}
+                  aria-pressed={isActive}
                   data-finger-tool={isFingerAssigned ? 'true' : undefined}
                   onPointerDown={(e) => {
                     lastPointerTypeRef.current = e.pointerType || 'mouse';
@@ -232,6 +237,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
             }}
             title={t('Straight Ruler (R)')}
             data-testid="toolstrip-straight-ruler-btn"
+            aria-pressed={straightRulerEnabled && hasOpenDocument}
             className={`relative w-8 h-7 rounded-ui-sm flex items-center justify-center transition-colors ${
               !hasOpenDocument
                 ? 'text-ui-disabled opacity-40 cursor-not-allowed'

@@ -184,6 +184,8 @@ fn drawing_on_an_empty_frame_adds_a_cel_to_its_folder() {
             ..Default::default()
         }));
         std::thread::sleep(Duration::from_millis(60));
+        // Tools that read the drawing leave out the same cels as the canvas
+        assert!(!handle.documents().read().active_document().unwrap().is_layer_shown(hidden));
         push_samples(&mut producers, &horizontal_stroke(200.0, true));
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -215,12 +217,15 @@ fn drawing_on_an_empty_frame_adds_a_cel_to_its_folder() {
     handle.documents().write().active_document_mut().unwrap().active_layer_id = Some(first.clone());
     let second = draw(1, &first);
     let third = draw(2, &second);
-    let expected = ["ink", "cels", third.as_str(), second.as_str(), first.as_str()];
-    assert_eq!(ids()[..5], expected);
+    // With the folder itself selected, as after adding a track
+    handle.documents().write().active_document_mut().unwrap().active_layer_id = Some("cels".into());
+    let fourth = draw(3, &third);
+    let expected = ["ink", "cels", &fourth, &third, &second, &first];
+    assert_eq!(ids()[..6], expected);
 
     // The stroke, then the cel together with the folder
     let undo = || handle.documents().write().active_document_mut().unwrap().undo();
-    for _ in 0..4 {
+    for _ in 0..6 {
         undo();
     }
     assert_eq!(ids()[..2], ["ink", first.as_str()]);
@@ -250,6 +255,33 @@ fn cpu_engine_paints_round_brush_and_undoes() {
 /// Free Transform in CPU mode through the real engine thread and its command channel
 /// (what the UI does with `INK_ENGINE_BACKEND=cpu`): begin → update → commit → undo; Liquify
 /// answers with the CPU-mode message the UI turns into a notice.
+/// The end taper needs the finished stroke, so pen-up paints it once more.
+#[test]
+fn cpu_engine_paints_a_procreate_brush_with_end_taper_and_undoes() {
+    let (handle, mut producers) = spawn_cpu_engine(320, 240);
+    let mut spec = crate::procreate::ProcreateBrushSpec::default();
+    (spec.taper.end, spec.taper.size) = (1.0, 1.0);
+    handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(NativeBrushConfig {
+        fg_color: [0.0, 0.0, 1.0],
+        size: 40.0,
+        hardness: 1.0,
+        spacing: 0.05,
+        stabilization: 0.0,
+        smoothing: false,
+        procreate: Some(Box::new(spec)),
+        ..Default::default()
+    })));
+    std::thread::sleep(Duration::from_millis(60));
+    push_samples(&mut producers, &horizontal_stroke(120.0, true));
+    assert!(wait_for_commit(&handle, Duration::from_secs(10)));
+    assert_eq!(active_pixel(&handle, 90, 120), [0, 0, 255, 255]);
+    let width = |x: i32| (90..150).filter(|y| active_pixel(&handle, x, *y)[3] > 127).count();
+    assert!(width(90) > width(205) + 8, "{} {}", width(90), width(205));
+    handle.documents().write().active_document_mut().unwrap().undo();
+    assert_eq!(active_pixel(&handle, 90, 120)[3], 0);
+    handle.shutdown();
+}
+
 #[test]
 fn cpu_engine_free_transform_moves_stroke_and_undoes() {
     use crate::tools::{TransformMode, TransformUpdatePayload};
@@ -640,5 +672,84 @@ fn cpu_engine_peer_tile_during_a_stroke_survives_commit_and_undo() {
     docs.write().get_document_mut("cpu-doc").unwrap().undo();
     assert_eq!(pixel(100, 210), [0, 0, 255, 255], "undo erased the peer's stroke");
     assert_eq!(pixel(140, 60)[3], 0, "undo takes the own stroke back");
+    handle.shutdown();
+}
+
+fn wait_for_quick_shape(handle: &EngineHandle, phase: crate::QuickShapePhase) -> crate::QuickShapeEvent {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in handle.events().try_iter() {
+            match ev {
+                EngineEvent::QuickShape(q) if q.phase == phase => return q,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no QuickShape event {phase:?}");
+}
+
+/// Holding the pen turns the stroke into the host's shape, dragging adjusts it, and the lift
+/// commits only the last shape as one undo step.
+#[test]
+fn quick_shape_replaces_the_held_stroke() {
+    let (handle, mut producers) = spawn_cpu_engine(400, 300);
+    let alpha = |x: i32, y: i32| {
+        let docs = handle.documents();
+        let mgr = docs.read();
+        let layer = mgr.active_document().unwrap().active_layer().unwrap();
+        layer.grid.read_rgba8_rect(RectI32::new(x, y, 1, 1), false, None).unwrap()[3]
+    };
+    let undo_steps = || {
+        let docs = handle.documents();
+        let mgr = docs.read();
+        mgr.active_document().unwrap().history.snapshot().index
+    };
+    let before = undo_steps();
+    handle.send_command(EngineCommand::SetQuickShapeEnabled(true));
+    std::thread::sleep(Duration::from_millis(30));
+
+    // A bent line
+    push_samples(
+        &mut producers,
+        &[(60.0, 60.0, 1), (120.0, 100.0, 2), (180.0, 100.0, 2), (240.0, 60.0, 2)],
+    );
+    let hold = wait_for_quick_shape(&handle, crate::QuickShapePhase::Hold);
+    assert_eq!(hold.points.len(), 4);
+    assert!((hold.x - 240.0).abs() < 0.5 && (hold.y - 60.0).abs() < 0.5);
+
+    let line = |x1: f64, y1: f64| -> Vec<[f64; 3]> {
+        (0..=20)
+            .map(|i| {
+                let t = i as f64 / 20.0;
+                let corner = if i == 0 || i == 20 { 1.0 } else { 0.0 };
+                [60.0 + (x1 - 60.0) * t, 60.0 + (y1 - 60.0) * t, corner]
+            })
+            .collect()
+    };
+    // An answer for another stroke changes nothing
+    handle.send_command(EngineCommand::QuickShapeApply { id: hold.id + 1, points: line(300.0, 60.0) });
+    handle.send_command(EngineCommand::QuickShapeApply { id: hold.id, points: line(240.0, 60.0) });
+    std::thread::sleep(Duration::from_millis(80));
+
+    push_samples(&mut producers, &[(240.0, 200.0, 2)]);
+    let drag = wait_for_quick_shape(&handle, crate::QuickShapePhase::Drag);
+    assert!((drag.y - 200.0).abs() < 0.5 && drag.points.is_empty());
+    handle.send_command(EngineCommand::QuickShapeApply { id: hold.id, points: line(240.0, 200.0) });
+    std::thread::sleep(Duration::from_millis(80));
+
+    push_samples(&mut producers, &[(240.0, 200.0, 3)]);
+    wait_for_quick_shape(&handle, crate::QuickShapePhase::End);
+    assert!(alpha(150, 130) > 200, "the adjusted line is painted");
+    assert!(alpha(238, 198) > 200, "up to its end");
+    assert_eq!(alpha(200, 60), 0, "the first line is gone");
+    assert_eq!(alpha(180, 100), 0, "the freehand stroke is gone");
+    assert_eq!(undo_steps(), before + 1, "one undo step");
+
+    // Off: the pen can rest without any event
+    handle.send_command(EngineCommand::SetQuickShapeEnabled(false));
+    push_samples(&mut producers, &[(60.0, 250.0, 1), (120.0, 250.0, 2), (200.0, 250.0, 2)]);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!handle.events().try_iter().any(|e| matches!(e, EngineEvent::QuickShape(_))));
     handle.shutdown();
 }

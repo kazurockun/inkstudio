@@ -3,8 +3,10 @@ import { BrushSettings, CanvasDimensions, LayerItem, ToolType } from '../types/e
 import { isBackgroundLayerId } from './drawing/types';
 import { CanvasNavigationHandle } from './useCanvasNavigation';
 import {
+  isPaintingOnModels,
   selectIsAnyModalOpen,
   uiStoreActions,
+  use3DStore,
   useAnimationCameraStore,
   useLayerMotionStore,
   useDocumentStore,
@@ -19,6 +21,7 @@ import {
   getEffectivePhysicalDpr,
 } from '../utils/interfaceScale';
 import { getEffectiveModifierKeysForTool } from '../utils/shortcutManager';
+import { useHeldCanvasAction } from '../utils/heldCanvasAction';
 import {
   CURSOR_PRO_OPTIONS_CHANGE_EVENT,
   CURSOR_PRO_OPTIONS_STORAGE_KEY,
@@ -91,6 +94,8 @@ export interface UseNativeEngineViewportParams {
   brushSettings: BrushSettings;
   primaryColor: string;
   activeLayer?: LayerItem | null;
+  /** The active layer is a folder, but a stroke makes a new cel to draw on */
+  drawsOnNewCel?: boolean;
   isMaskMode?: boolean;
   isSquare: boolean;
   thicknessRatio: number;
@@ -457,6 +462,11 @@ export function computeNativeBrushSyncSignature(
       brushSettings.brushDensity,
       brushSettings.adjustDensityByGap,
       brushSettings.cspRules,
+      brushSettings.photoshopRules,
+      brushSettings.tipNoise,
+      brushSettings.krita,
+      brushSettings.procreate,
+      brushSettings.mypaint,
       brushSettings.hardness,
       brushSettings.antiAlias,
       brushSettings.spacing,
@@ -614,6 +624,7 @@ export function useNativeEngineViewport({
   brushSettings,
   primaryColor,
   activeLayer,
+  drawsOnNewCel = false,
   isMaskMode = false,
   isSquare,
   thicknessRatio,
@@ -651,12 +662,14 @@ export function useNativeEngineViewport({
   const wheelModeRaw = modifierKeys?.mouseWheel ?? 'zoom';
   const globalPressureCurve = useUiStore((s) => s.appSettings.pressureCurve);
   const isUpdaterModalOpen = useUpdaterStore((s) => s.isModalOpen);
+  const isPainting3D = use3DStore((s) => s.isPainting3D);
   const isUiModalOpen = useUiStore(
     (s) =>
       selectIsAnyModalOpen(s) ||
       s.isBrushStudioModalOpen ||
       s.isAppearanceStudioOpen ||
-      s.is3DLayerOpen
+      // With any other tool the 3D stage lets the pointer through, so one can draw over the model
+      (s.is3DLayerOpen && (tool === '3d' || isPaintingOnModels(tool, isPainting3D)))
   );
   const isModalOpen = isUiModalOpen || isUpdaterModalOpen || hasDomModal;
   const isWorkspaceVisible = hasOpenDocument && appView === 'workspace';
@@ -699,10 +712,16 @@ export function useNativeEngineViewport({
   const lastRulerSyncSigRef = useRef<string>('');
   const lastPressureCurveSigRef = useRef<string>('');
 
+  const isCanvasKeyHeld = useHeldCanvasAction() !== 'none';
   const nativeStrokeOwned =
     nativeActive &&
     isWorkspaceVisible &&
-    canNativeEngineHandleBrush(tool, brushSettings, activeLayer, isMaskMode);
+    canNativeEngineHandleBrush(
+      tool,
+      brushSettings,
+      drawsOnNewCel ? undefined : activeLayer,
+      isMaskMode
+    );
 
   // Detect native Windows DX12 DirectComposition engine once on desktop
   useEffect(() => {
@@ -1531,6 +1550,8 @@ export function useNativeEngineViewport({
       isZoomDragging ||
       isRotateModifier ||
       isResizingBrush ||
+      isCanvasKeyHeld ||
+      Boolean(isTipCursorTool && brushSettings.hideCursor) ||
       !isNativeStrokeTool(tool);
 
     void setNativeCursor({
@@ -1552,6 +1573,8 @@ export function useNativeEngineViewport({
     nativeActive,
     hasOpenDocument,
     tool,
+    isTipCursorTool,
+    brushSettings.hideCursor,
     brushSettings.size,
     thicknessRatio,
     thicknessVertical,
@@ -1569,6 +1592,7 @@ export function useNativeEngineViewport({
     isZoomDragging,
     isRotateModifier,
     isResizingBrush,
+    isCanvasKeyHeld,
   ]);
 
   // Sync interaction policy (tool classification, wheel mode, focus & modal guards)
@@ -1587,7 +1611,8 @@ export function useNativeEngineViewport({
 
     void setNativePolicy({
       activeTool: classifyNativeTool(tool),
-      nativeStrokeEnabled: nativeStrokeOwned && !isResizingBrush && !isEditingMovement,
+      nativeStrokeEnabled: 
+        nativeStrokeOwned && !isResizingBrush && !isCanvasKeyHeld && !isEditingMovement,
       wheelMode,
       textInputFocused,
       workspaceInteracting,
@@ -1601,6 +1626,7 @@ export function useNativeEngineViewport({
     tool,
     nativeStrokeOwned,
     isResizingBrush,
+    isCanvasKeyHeld,
     isEditingMovement,
     wheelModeRaw,
     modifierKeys,

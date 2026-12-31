@@ -58,6 +58,7 @@ struct PendingStartupCommands {
     pressure_curve: Option<GlobalPressureCurve>,
     rulers: Option<(Option<StraightRulerConfig>, Option<PerspectiveRulerConfig>)>,
     symmetry_ruler: Option<Option<SymmetryRulerConfig>>,
+    quick_shape_enabled: Option<bool>,
     stabilizer_mode: Option<(StabilizerMode, f32)>,
     cursor_pro_options: Option<CursorProConfig>,
     policy: Option<InteractionPolicy>,
@@ -445,6 +446,9 @@ fn replay_pending(engine: &EngineHandle, pending: PendingStartupCommands) {
     if let Some((straight, perspective)) = pending.rulers {
         engine.send_command(EngineCommand::SetRulers { straight, perspective });
     }
+    if let Some(enabled) = pending.quick_shape_enabled {
+        engine.send_command(EngineCommand::SetQuickShapeEnabled(enabled));
+    }
     if let Some(sym) = pending.symmetry_ruler {
         engine.send_command(EngineCommand::SetSymmetryRuler(sym));
     }
@@ -512,6 +516,9 @@ fn spawn_event_bridge(
                         }
                         let _ = app_handle.emit(EVENT_DIAGNOSTICS, diag);
                     }
+                    EngineEvent::QuickShape(ev) => {
+                        let _ = app_handle.emit(EVENT_QUICK_SHAPE, ev);
+                    }
                     EngineEvent::PointerStat { doc_x, doc_y, pressure } => {
                         let _ = app_handle.emit(EVENT_POINTER_STAT, NativePointerStatPayload { doc_x, doc_y, pressure });
                     }
@@ -521,6 +528,13 @@ fn spawn_event_bridge(
                     }
                     EngineEvent::ThumbnailsUpdated { doc_id, updates } => {
                         let _ = app_handle.emit(EVENT_THUMBNAILS, NativeThumbnailsEventPayload { doc_id, updates });
+                    }
+                    EngineEvent::VectorLinesChanged { doc_id, layer_id, stroke_id, result } => {
+                        crate::raster_journal::notify_history_changed();
+                        let _ = app_handle.emit(
+                            EVENT_VECTOR_LINES_CHANGED,
+                            VectorLinesChangedPayload { doc_id, layer_id, stroke_id, result },
+                        );
                     }
                     EngineEvent::StrokeCommitted {
                         doc_id,
@@ -937,6 +951,14 @@ pub fn set_rulers(straight: Option<StraightRulerConfig>, perspective: Option<Per
     );
 }
 
+pub fn set_quick_shape_enabled(enabled: bool) {
+    send_or_queue(enabled, EngineCommand::SetQuickShapeEnabled, |p, v| p.quick_shape_enabled = Some(v));
+}
+
+pub fn quick_shape_apply(id: u32, points: Vec<[f64; 3]>) {
+    send(EngineCommand::QuickShapeApply { id, points });
+}
+
 pub fn set_symmetry_ruler(config: Option<SymmetryRulerConfig>) {
     send_or_queue(config, EngineCommand::SetSymmetryRuler, |p, v| p.symmetry_ruler = Some(v));
 }
@@ -1013,6 +1035,14 @@ pub fn get_diagnostics() -> EngineDiagnostics {
 
 pub fn retouch_session() -> Arc<Mutex<RetouchSession>> {
     engine().map(|e| e.retouch_session()).unwrap_or_else(|| Arc::clone(&FALLBACK_RETOUCH_SESSION))
+}
+
+pub fn vector_edit(edit: VectorEdit) -> Result<VectorEditResult, String> {
+    request(60, "VectorEdit", |reply| EngineCommand::VectorEdit { edit, reply })
+}
+
+pub fn set_vector_eraser_mode(mode: VectorEraserMode) {
+    send(EngineCommand::SetVectorEraserMode(mode));
 }
 
 pub fn liquify_begin(multi_layer: bool, layer_ids: Option<Vec<String>>) -> Result<Vec<String>, String> {

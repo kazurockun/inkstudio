@@ -1,3 +1,4 @@
+import { DEFAULT_FOV, MAX_FOV, MIN_FOV } from '../utils/camera3D';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -22,8 +23,10 @@ import {
   PaintRoller,
   Paintbrush,
   PenTool,
+  Spline,
   Pipette,
   RotateCcw,
+  Move,
   Scaling,
   Search,
   Shapes,
@@ -44,6 +47,7 @@ import {
   GradientBlendMode,
   GradientRepeatMode,
   GradientType,
+  LineToolMode,
   LiquifyMode,
   LiquifyTarget,
   LIQUIFY_TARGET_OPTIONS,
@@ -80,6 +84,7 @@ import { activateQuickBrush, resolveQuickBrush } from '../utils/quickBrushUtils'
 import { Gizmo3DMode, Shading3DMode, Tool3DMode } from '../utils/tool3DRules';
 import { FontFamilySelect } from './FontFamilySelect';
 import {
+  scene3DBridge,
   store3DActions,
   toolStoreActions,
   uiStoreActions,
@@ -94,6 +99,7 @@ import { isOpenShape } from '../utils/shapeEngine';
 import { isSelectionCombineTool } from '../utils/shortcutManager';
 import {
   FILL_METHOD_LABELS,
+  LINE_TOOL_MODE_OPTIONS,
   LIQUIFY_MODE_OPTIONS,
   RETOUCH_MODE_OPTIONS,
   SHAPE_KIND_OPTIONS,
@@ -107,6 +113,7 @@ import { BRUSH_COMBINE_OPTIONS } from './brushCombineOptions';
 import { SelectionModeControl } from './SelectionModeControl';
 import { TATE_CHU_YOKO_HINT } from './TateChuYokoControl';
 import { isImeComposing, useI18n } from '../i18n';
+import { useLineEditControls } from '../hooks/useLineEditControls';
 import { EYEDROPPER_AREA_OPTIONS, useEyedropperOptions } from '../hooks/useEyedropperOptions';
 
 export {
@@ -137,7 +144,9 @@ const BRUSH_FILTER_TABS: ReadonlyArray<{ id: 'all' | BrushCategory | 'custom'; l
   { id: 'sketch', label: 'Sketch' },
   { id: 'brush', label: 'Brush' },
   { id: 'blend', label: 'Blend' },
+  { id: 'watercolor', label: 'Watercolor' },
   { id: 'natural-paint', label: 'Paint' },
+  { id: 'texture', label: 'Texture' },
   { id: 'eraser', label: 'Eraser' },
   { id: 'custom', label: 'Custom' },
 ];
@@ -1164,6 +1173,27 @@ const GradientOptionsSegment: React.FC = React.memo(() => {
 });
 GradientOptionsSegment.displayName = 'GradientOptionsSegment';
 
+const MoveOptionsSegment: React.FC<{ onTransformSelection?: () => void }> = React.memo(
+  ({ onTransformSelection }) => {
+    const { t } = useI18n();
+    return (
+      <>
+        <ToolLabelBadge icon={<Move className="w-3 h-3" />} label={t('Move')} />
+        <ActionChip
+          icon={<Scaling className="w-3 h-3 text-ui-accent" />}
+          label={t('Free Transform')}
+          title={t('Start Free Transform (Ctrl+T)')}
+          onClick={onTransformSelection ? () => onTransformSelection() : undefined}
+        />
+        <span className="text-[10px] text-ui-muted pl-1">
+          {t('Drag to move the layer, or only the selected pixels · Shift: straight line · Esc: put back')}
+        </span>
+      </>
+    );
+  }
+);
+MoveOptionsSegment.displayName = 'MoveOptionsSegment';
+
 const TransformOptionsSegment: React.FC<{
   tool: ToolType;
   onTransformSelection?: () => void;
@@ -1389,7 +1419,7 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
   const gizmoSpace = use3DStore((s) => s.gizmoSpace);
   const shadingMode = use3DStore((s) => s.shadingMode);
   const opacity = use3DStore((s) => s.opacity);
-  const fov = use3DStore((s) => s.fov);
+  const fov = use3DStore((s) => s.camera.fov);
   const snapEnabled = use3DStore((s) => s.snapEnabled);
   const showGrid = use3DStore((s) => s.showGrid);
   const toonOutline = use3DStore((s) => s.toonOutline);
@@ -1407,6 +1437,7 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
         <option value="smart">{t('Smart')}</option>
         <option value="camera-orbit">{t('Camera Orbit')}</option>
         <option value="camera-pan">{t('Camera Pan')}</option>
+        <option value="camera-zoom">{t('Camera Zoom')}</option>
         <option value="model-rotate">{t('Model Rotate')}</option>
         <option value="model-move">{t('Model Move')}</option>
         <option value="model-scale">{t('Model Scale')}</option>
@@ -1476,13 +1507,13 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
         <ScrubSlider
           label={t('FOV')}
           size="xs"
-          min={18}
-          max={95}
+          min={MIN_FOV}
+          max={MAX_FOV}
           step={1}
-          defaultValue={45}
+          defaultValue={DEFAULT_FOV}
           unit="°"
           value={Math.round(fov)}
-          onChange={(v) => store3DActions.setFov(v)}
+          onChange={(v) => scene3DBridge.setCamera?.({ fov: v, parallel: false })}
         />
       </div>
 
@@ -1639,6 +1670,86 @@ const PenOptionsSegment: React.FC = React.memo(() => {
 });
 PenOptionsSegment.displayName = 'PenOptionsSegment';
 
+const LineOptionsSegment: React.FC = React.memo(() => {
+  const { t } = useI18n();
+  const { mode, size, strength, isLess } = useToolStore((s) => s.lineToolSettings);
+  const lines = useLineEditControls();
+  return (
+    <>
+      <ToolLabelBadge icon={<Spline className="w-3 h-3" />} label={t('Edit Lines')} />
+      <select
+        aria-label={t('Edit Lines')}
+        value={mode}
+        onChange={(e) =>
+          toolStoreActions.updateLineToolSettings({ mode: e.target.value as LineToolMode })
+        }
+        className={compactSelectClass}
+      >
+        {LINE_TOOL_MODE_OPTIONS.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {t(opt.label)}
+          </option>
+        ))}
+      </select>
+      {mode !== 'points' && (
+        <div className="w-[110px] shrink-0">
+          <ScrubSlider
+            label={t('Size')}
+            {...TOOL_SLIDERS.lineToolSize}
+            size="xs"
+            value={size}
+            onChange={(v) => toolStoreActions.updateLineToolSettings({ size: v })}
+          />
+        </div>
+      )}
+      {mode !== 'points' && mode !== 'bend' && (
+        <div className="w-[110px] shrink-0">
+          <ScrubSlider
+            label={t('Strength')}
+            {...TOOL_SLIDERS.lineToolStrength}
+            size="xs"
+            value={strength}
+            onChange={(v) => toolStoreActions.updateLineToolSettings({ strength: v })}
+          />
+        </div>
+      )}
+      {(mode === 'thickness' || mode === 'opacity') && (
+        <ToggleChip
+          active={isLess}
+          label={mode === 'thickness' ? t('Thinner') : t('Fainter')}
+          onClick={() => toolStoreActions.updateLineToolSettings({ isLess: !isLess })}
+        />
+      )}
+      {lines.count > 0 && (
+        <>
+          <BarDivider />
+          <div className="w-[110px] shrink-0">
+            <ScrubSlider
+              label={t('Thickness')}
+              {...TOOL_SLIDERS.lineThickness}
+              size="xs"
+              value={lines.thickness}
+              onChange={lines.setThickness}
+            />
+          </div>
+          <div className="w-[110px] shrink-0">
+            <ScrubSlider
+              label={t('Opacity')}
+              {...TOOL_SLIDERS.lineOpacity}
+              size="xs"
+              value={lines.opacity}
+              onChange={lines.setOpacity}
+            />
+          </div>
+          <ActionChip label={t('Smooth')} onClick={lines.smooth} />
+          <ActionChip label={t('Use Current Brush')} onClick={lines.useBrush} />
+        </>
+      )}
+    </>
+  );
+});
+LineOptionsSegment.displayName = 'LineOptionsSegment';
+
 const LiquifyOptionsSegment: React.FC = React.memo(() => {
   const { t } = useI18n();
   const ls = useToolStore((s) => s.liquifySettings);
@@ -1664,7 +1775,7 @@ const LiquifyOptionsSegment: React.FC = React.memo(() => {
           {...TOOL_SLIDERS.liquifySize}
           size="xs"
           value={ls.size}
-          onChange={(v) => toolStoreActions.updateLiquifySettings({ size: Math.round(v) })}
+          onChange={(v) => toolStoreActions.updateLiquifySettings({ size: v })}
         />
       </div>
       <div className="w-[104px] shrink-0">
@@ -1732,7 +1843,7 @@ const RetouchOptionsSegment: React.FC = React.memo(() => {
           {...TOOL_SLIDERS.retouchSize}
           size="xs"
           value={rs.size}
-          onChange={(v) => toolStoreActions.updateRetouchSettings({ size: Math.round(v) })}
+          onChange={(v) => toolStoreActions.updateRetouchSettings({ size: v })}
         />
       </div>
       <div className="w-[104px] shrink-0">
@@ -2002,6 +2113,9 @@ const ToolOptionsBarInner: React.FC<Omit<ToolOptionsBarProps, 'forceVisible'>> =
       if (tool === 'gradient') {
         return <GradientOptionsSegment />;
       }
+      if (tool === 'move') {
+        return <MoveOptionsSegment onTransformSelection={onTransformSelection} />;
+      }
       if (tool === 'transform' || tool === 'object') {
         return (
           <TransformOptionsSegment
@@ -2024,6 +2138,9 @@ const ToolOptionsBarInner: React.FC<Omit<ToolOptionsBarProps, 'forceVisible'>> =
       }
       if (tool === 'pen') {
         return <PenOptionsSegment />;
+      }
+      if (tool === 'edit-lines') {
+        return <LineOptionsSegment />;
       }
       if (tool === 'liquify') {
         return <LiquifyOptionsSegment />;

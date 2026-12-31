@@ -8,19 +8,21 @@ import {
   ExpressionColor,
   FilterType,
   LayerItem,
+  MenuItem,
   MenuSection,
   SoftProofSettings,
   TransformMode,
   isFolderLikeLayer,
 } from '../types/editor';
 import { ADJUSTMENT_LABELS, ADJUSTMENT_TYPES } from '../utils/adjustmentTypes';
-import { PerspectiveRuler, StraightRuler } from '../types/perspective';
+import { LayerRuler, PerspectiveRuler, StraightRuler } from '../types/perspective';
 import {
   AnimationCelInsertMode,
   createDefaultAnimationTimeline,
   getCelInsertAvailability,
 } from '../utils/animationEngine';
 import { createDefaultPerspectiveRuler, applyWormsEyePreset } from '../utils/perspectiveMath';
+import { layerRulerMenuItems, layerSymmetryMenuItems } from '../utils/layerRulerMenu';
 import { SYMMETRY_MODE_OPTIONS, useSymmetryRulerState } from '../utils/symmetryRuler';
 import {
   CANVAS_GRID_SIZE_PRESETS,
@@ -29,6 +31,12 @@ import {
   subscribeCanvasGrid,
   updateCanvasGrid,
 } from '../utils/canvasGrid';
+import {
+  SPIRAL_CORNERS,
+  SPIRAL_FITS,
+  SpiralCorner,
+  SpiralFit,
+} from '../utils/compositionGuides';
 import { projectManager } from '../services/projectManager';
 import { projectStoreActions, useProjectStore } from '../stores/useProjectStore';
 import { isTauriDesktop } from '../utils/osFileOpen';
@@ -51,6 +59,7 @@ import {
   toolStoreActions,
   uiStoreActions,
   useDocumentStore,
+  selectCompositionGuides,
   selectActiveSubToolPresetId,
   useToolStore,
   useUiStore,
@@ -70,6 +79,7 @@ import { useUpdaterStore } from '../stores/useUpdaterStore';
 import { useI18n } from '../i18n';
 import {
   DEFAULT_COMMANDS,
+  MENU_COMMAND_PREFIX,
   detectShortcutPlatform,
   getOsModifierDisplayName,
   parseShortcut,
@@ -98,6 +108,7 @@ export interface UseAppMenuSectionsParams {
   flipY: boolean;
   perspectiveRuler: PerspectiveRuler | null;
   straightRuler?: StraightRuler | null;
+  changeLayerRulers: (layerId: string, change: (rulers: LayerRuler[]) => LayerRuler[]) => void;
   softProofSettings: SoftProofSettings;
   activeAnimationTimeline: AnimationTimeline | null;
   clearCanvas: () => void;
@@ -141,7 +152,9 @@ export interface UseAppMenuSectionsParams {
   handleMoveActiveLayer?: (direction: 'up' | 'down') => void;
   handleToggleActiveLayerProperty?: (prop: 'clipping' | 'alphaLock' | 'lock' | 'visibility') => void;
   rotateViewBy?: (deltaDeg: number) => void;
-  handleAddLayer: (type?: 'raster' | 'folder') => void;
+  soloLayerId?: string | null;
+  handleSoloLayer?: (layerId: string) => void;
+  handleAddLayer: (type?: 'raster' | 'folder' | 'vector') => void;
   handleFillScreentone?: () => void;
   toggleTone?: (layerId: string) => void;
   handleOpenAdjustmentModal: (
@@ -171,6 +184,7 @@ export interface UseAppMenuSectionsParams {
   resetViewFlip: () => void;
   handleUpdateAnimationTimeline: (timeline: AnimationTimeline | null) => void;
   handleAddAnimationCel: (frameIndex: number) => void;
+  handleMakeCelFromLayers?: () => void;
   handleAnimationCelAction?: (mode: AnimationCelInsertMode, targetFrame: number) => void;
   handleAddDefaultFrameFolder?: () => void;
   handleRasterizeLayer?: (layerId: string) => void;
@@ -178,6 +192,19 @@ export interface UseAppMenuSectionsParams {
   handleToggleTimelapseRecording?: () => void;
   showToast: (msg: string) => void;
 }
+
+const SPIRAL_CORNER_LABELS: Record<SpiralCorner, string> = {
+  'top-left': 'Top Left',
+  'top-right': 'Top Right',
+  'bottom-right': 'Bottom Right',
+  'bottom-left': 'Bottom Left',
+};
+
+const SPIRAL_FIT_LABELS: Record<SpiralFit, string> = {
+  stretch: 'Golden Spiral: Stretch to Canvas',
+  width: 'Golden Spiral: Fit Width',
+  height: 'Golden Spiral: Fit Height',
+};
 
 export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSection[] {
   const {
@@ -195,6 +222,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     flipY,
     perspectiveRuler,
     straightRuler,
+    changeLayerRulers,
     softProofSettings,
     activeAnimationTimeline,
     clearCanvas,
@@ -235,6 +263,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     handleMoveActiveLayer,
     handleToggleActiveLayerProperty,
     rotateViewBy,
+    soloLayerId = null,
+    handleSoloLayer,
     handleAddLayer,
     handleFillScreentone,
     toggleTone,
@@ -263,6 +293,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     handleUpdateAnimationTimeline,
     handleAddAnimationCel,
     handleAnimationCelAction,
+    handleMakeCelFromLayers,
     handleAddDefaultFrameFolder,
     handleRasterizeLayer,
     isTimelapseRecording = false,
@@ -285,6 +316,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
   const showStatusBar = useWorkspaceStore((s) => s.showStatusBar);
   const showDocumentTabs = useWorkspaceStore((s) => s.showDocumentTabs);
   const showCommandBar = useWorkspaceStore((s) => s.showCommandBar);
+  const quietPanels = useWorkspaceStore((s) => s.quietPanels);
   const showToolOptionsBar = useWorkspaceStore((s) => s.showToolOptionsBar);
   const navigatorPreviewMode = useWorkspaceStore((s) => s.navigatorPreviewMode);
   const isAppearanceStudioOpen = useUiStore((s) => s.isAppearanceStudioOpen);
@@ -296,9 +328,12 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     return (commandId: string): string | undefined => {
       if (cache.has(commandId)) return cache.get(commandId);
       const cmd = DEFAULT_COMMANDS.find((c) => c.id === commandId);
+      const keys = cmd
+        ? resolveCommandShortcut(cmd, shortcutOverrides)
+        : shortcutOverrides?.[commandId];
       let label: string | undefined;
-      if (cmd) {
-        const parsed = parseShortcut(resolveCommandShortcut(cmd, shortcutOverrides));
+      if (keys) {
+        const parsed = parseShortcut(keys);
         if (parsed) {
           const parts: string[] = [];
           if (parsed.ctrl) parts.push(platform === 'mac' && !parsed.meta ? 'Cmd' : 'Ctrl');
@@ -321,6 +356,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
   const hasProject = useProjectStore((s) => s.project !== null);
   const showPrintGuides = useProjectStore((s) => s.showPrintGuides);
   useEffect(() => subscribeCanvasGrid(setCanvasGrid), []);
+  const compositionGuides = useDocumentStore(selectCompositionGuides);
   const visiblePanels = useMemo(() => listVisiblePanelIds(workspaceLayout), [workspaceLayout]);
   const [symmetryRuler, updateSymmetryRuler] = useSymmetryRulerState();
   const isSymmetryActive = symmetryRuler.enabled && symmetryRuler.mode !== 'off';
@@ -337,7 +373,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     [activeAnimationTimeline, validLayerIds]
   );
 
-  return useMemo(
+  const sections = useMemo<MenuSection[]>(
     () => [
       {
         id: 'file',
@@ -363,11 +399,11 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'file-import-brush',
-            label: t('Import Brush (.inkb, .sut, .sutg, .mokobrushes)...'),
+            label: t('Import Brush (.inkb, .sut, .sutg, .abr, .kpp, .bundle, .gbr, .gih, .brush, .brushset, .mokobrushes, .myb, .tpl)...'),
             onClick: () => {
               const input = document.createElement('input');
               input.type = 'file';
-              input.accept = '.inkb,.sut,.sutg,.mokobrushes';
+              input.accept = '.inkb,.sut,.sutg,.abr,.kpp,.bundle,.gbr,.gih,.brush,.brushset,.mokobrushes,.myb,.tpl';
               input.onchange = async () => {
                 const file = input.files?.[0];
                 if (file) {
@@ -425,7 +461,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'file-import-3d',
-            label: t('Import 3D Model (.glb, .obj)...'),
+            label: t('Import 3D Model or Pose...'),
             disabled: !hasOpenDocument,
             onClick: handleTriggerImport3DFile,
           },
@@ -552,7 +588,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'edit-import-3d',
-            label: t('Import 3D File (.glb, .obj)...'),
+            label: t('Import 3D Model or Pose...'),
             disabled: !hasOpenDocument,
             onClick: handleTriggerImport3DFile,
           },
@@ -560,7 +596,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             id: 'edit-delete',
             // Mirrors Delete / Backspace: clears selected pixels when there is a selection, otherwise clears the active layer content
             label: selection ? t('Delete Selected Pixels') : t('Clear Active Layer'),
-            shortcut: sc('edit.delete'),
+            shortcut: sc('edit.delete') || (selection ? undefined : sc('layer.clear')),
             disabled:
               !hasOpenDocument ||
               !activeLayer ||
@@ -572,6 +608,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 {
                   id: 'edit-clear-layer',
                   label: t('Clear Active Layer'),
+                  shortcut: sc('layer.clear'),
                   disabled:
                     !hasOpenDocument ||
                     !activeLayer ||
@@ -907,6 +944,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             onClick: () => handleAddLayer('raster'),
           },
           {
+            id: 'layer-new-vector',
+            label: t('New Vector Layer'),
+            shortcut: sc('layer.newVector'),
+            disabled: !hasOpenDocument,
+            onClick: () => handleAddLayer('vector'),
+          },
+          {
             id: 'layer-new-folder',
             label: t('New Folder'),
             disabled: !hasOpenDocument,
@@ -1054,7 +1098,6 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               !hasOpenDocument ||
               !activeLayer ||
               activeLayerEffectivelyLocked ||
-              isFolderLikeLayer(activeLayer) ||
               activeLayer.type === 'adjustment',
             onClick: () => handleOpenLayerStylesModal(activeLayerId),
           },
@@ -1232,6 +1275,16 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             shortcut: sc('layer.toggleVisibility'),
             disabled: !hasOpenDocument || !activeLayer || !handleToggleActiveLayerProperty,
             onClick: () => handleToggleActiveLayerProperty?.('visibility'),
+          },
+          {
+            id: 'layer-solo',
+            label:
+              soloLayerId && soloLayerId === activeLayerId
+                ? t('Exit Solo Mode')
+                : t('Solo / Isolate Layer'),
+            shortcut: sc('layer.solo'),
+            disabled: !hasOpenDocument || !activeLayer || !handleSoloLayer,
+            onClick: () => handleSoloLayer?.(activeLayerId),
           },
           { id: 'layer-div-delete', label: '', divider: true },
           {
@@ -1575,6 +1628,31 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               ]),
           { id: 'ruler-div-symmetry', label: '', divider: true },
           {
+            id: 'ruler-layer-submenu',
+            label: t('Layer Rulers'),
+            disabled: !hasOpenDocument || !activeLayer,
+            submenu: layerRulerMenuItems(
+              activeLayer,
+              dimensions,
+              changeLayerRulers,
+              t,
+              activeLayerEffectivelyLocked
+            ),
+          },
+          {
+            id: 'ruler-layer-symmetry-submenu',
+            label: t('Symmetry Ruler of Layer'),
+            checked: Boolean(activeLayer?.rulers?.some((r) => r.kind === 'symmetry')),
+            disabled: !hasOpenDocument || !activeLayer,
+            submenu: layerSymmetryMenuItems(
+              activeLayer,
+              dimensions,
+              changeLayerRulers,
+              t,
+              activeLayerEffectivelyLocked
+            ),
+          },
+          {
             id: 'ruler-symmetry-submenu',
             label: t('Symmetry Ruler'),
             checked: isSymmetryActive,
@@ -1898,6 +1976,61 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 prev ? { ...prev, snapEnabled: !prev.snapEnabled } : null
               ),
           },
+          {
+            id: 'view-composition-submenu',
+            label: t('Composition Guides'),
+            checked: compositionGuides.visible,
+            disabled: !hasOpenDocument,
+            submenu: [
+              {
+                id: 'view-composition-toggle',
+                label: t('Show Composition Guides'),
+                shortcut: sc('view.compositionGuides'),
+                checked: compositionGuides.visible,
+                onClick: () => void documentStoreActions.toggleCompositionGuides(),
+              },
+              { id: 'view-composition-div-grids', label: '', divider: true },
+              {
+                id: 'view-composition-thirds',
+                label: t('Rule of Thirds'),
+                checked: compositionGuides.type === 'thirds',
+                onClick: () =>
+                  documentStoreActions.updateCompositionGuides({ visible: true, type: 'thirds' }),
+              },
+              {
+                id: 'view-composition-golden',
+                label: t('Golden Ratio'),
+                checked: compositionGuides.type === 'golden',
+                onClick: () =>
+                  documentStoreActions.updateCompositionGuides({ visible: true, type: 'golden' }),
+              },
+              { id: 'view-composition-div-spiral', label: '', divider: true },
+              ...SPIRAL_CORNERS.map((corner) => ({
+                id: `view-composition-spiral-${corner}`,
+                label: t('Golden Spiral: {corner}', { corner: t(SPIRAL_CORNER_LABELS[corner]) }),
+                checked:
+                  compositionGuides.type === 'spiral' && compositionGuides.spiral.corner === corner,
+                onClick: () =>
+                  documentStoreActions.updateCompositionGuides({
+                    visible: true,
+                    type: 'spiral',
+                    spiral: { corner },
+                  }),
+              })),
+              { id: 'view-composition-div-spiral-fit', label: '', divider: true },
+              ...SPIRAL_FITS.map((fit) => ({
+                id: `view-composition-spiral-fit-${fit}`,
+                label: t(SPIRAL_FIT_LABELS[fit]),
+                checked: compositionGuides.type === 'spiral' && compositionGuides.spiral.fit === fit,
+                onClick: () =>
+                  documentStoreActions.updateCompositionGuides({
+                    visible: true,
+                    type: 'spiral',
+                    spiral: { fit },
+                  }),
+              })),
+            ],
+          },
           { id: 'view-div-soft-proof', label: '', divider: true },
           {
             id: 'view-proof-setup',
@@ -1975,6 +2108,12 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 handleAddAnimationCel(activeAnimationTimeline.currentFrame);
               }
             },
+          },
+          {
+            id: 'anim-make-cel',
+            label: t('Make Cel from Selected Layers'),
+            disabled: !hasOpenDocument || !activeLayer,
+            onClick: () => handleMakeCelFromLayers?.(),
           },
           {
             id: 'anim-split-duplicate-submenu',
@@ -2222,6 +2361,12 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             checked: showStatusBar,
             onClick: () => workspaceStoreActions.setShowStatusBar(!showStatusBar),
           },
+          {
+            id: 'window-toggle-quiet-panels',
+            label: t('Quiet Panels'),
+            checked: quietPanels,
+            onClick: () => workspaceStoreActions.setQuietPanels(!quietPanels),
+          },
           { id: 'window-div-appearance', label: '', divider: true },
           ...(onOpenCollabModal
             ? [
@@ -2302,6 +2447,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       activeSavedWorkspaceId,
       addLayerMask,
       canvasGrid,
+      compositionGuides,
       showSelectionOutline,
       hasProject,
       showPrintGuides,
@@ -2315,6 +2461,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       handleMoveActiveLayer,
       handleToggleActiveLayerProperty,
       rotateViewBy,
+      soloLayerId,
+      handleSoloLayer,
       canRedo,
       canUndo,
       clearCanvas,
@@ -2325,6 +2473,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       flipY,
       handleAddAnimationCel,
       handleAnimationCelAction,
+      handleMakeCelFromLayers,
       handleAddDefaultFrameFolder,
       handleAddLayer,
       handleApplyReverseGradient,
@@ -2381,6 +2530,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       savedWorkspaces,
       searchCommandsShortcut,
       straightRuler,
+      changeLayerRulers,
       symmetryRuler,
       updateSymmetryRuler,
       redo,
@@ -2393,6 +2543,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       showCommandBar,
       showDocumentTabs,
       showStatusBar,
+      quietPanels,
       showToolOptionsBar,
       showToast,
       softProofSettings.enabled,
@@ -2414,4 +2565,15 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       zoomOut,
     ]
   );
+
+  // Items without a command of their own show the key that the user gave them
+  return useMemo(() => {
+    const withKeys = (items: MenuItem[]): MenuItem[] =>
+      items.map((item) => {
+        if (item.submenu) return { ...item, submenu: withKeys(item.submenu) };
+        const shortcut = item.divider ? undefined : sc(`${MENU_COMMAND_PREFIX}${item.id}`);
+        return shortcut ? { ...item, shortcut } : item;
+      });
+    return sections.map((section) => ({ ...section, items: withKeys(section.items) }));
+  }, [sections, sc]);
 }
