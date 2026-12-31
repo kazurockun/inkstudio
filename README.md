@@ -1,8 +1,6 @@
 # Ink Studio
 
-> **This fork adds InkPen Lab** — a headless adapter that lets an AI agent hold the pen (no image-generation model). See [INKPEN-LAB.md](./INKPEN-LAB.md) for details and examples.
-
-Painting, comics and animation software for Windows, macOS and Linux. Free, open source, works offline. No account, no AI features.
+Painting, comics and animation software for Windows, macOS and Linux. Free, open source, works offline. No account, no generative AI.
 
 [Website](https://praisesora.github.io/inkstudio/) · [Download](https://github.com/praisesora/inkstudio/releases/latest) · [Changelog](./CHANGELOG.md) · [Discord](https://discord.gg/37dYhgBePe) · [X](https://x.com/inkstudio_app) · [Issues](https://github.com/praisesora/inkstudio/issues)
 
@@ -10,7 +8,7 @@ Painting, comics and animation software for Windows, macOS and Linux. Free, open
 
 ## Download
 
-Current version: [**2.4.1**](https://github.com/praisesora/inkstudio/releases/latest)
+Current version: [**2.5.0**](https://github.com/praisesora/inkstudio/releases/latest)
 
 | System | File | Updates |
 | --- | --- | --- |
@@ -20,6 +18,7 @@ Current version: [**2.4.1**](https://github.com/praisesora/inkstudio/releases/la
 | Linux, any distro | `.AppImage` | Automatic |
 | Debian, Ubuntu, Mint | `.deb` | Manual |
 | Fedora | `.rpm` | Manual |
+| Arch Linux | `.pkg.tar.zst` | Manual |
 
 The macOS build is not notarized. After moving it to Applications, run once:
 
@@ -42,15 +41,16 @@ xattr -cr "/Applications/Ink Studio.app"
 
 | | |
 | --- | --- |
-| **Brushes** | 58 brushes, 3 erasers, Brush Studio, dual tips, custom tips from an image or the canvas |
-| **Color** | Pigment mixing, impasto, color wheel, 3D color sphere, color sets |
-| **Editing** | Vector and adjustment layers, filters with live preview, Liquify, Puppet Warp, Mesh and Cage transforms, gap-closing fill |
-| **Comics** | Multi-page projects, spreads, print guides, page numbers, panels, vertical text, screentones, perspective rulers |
-| **3D** | Poseable figures, hands and heads, face and body sliders, skeleton view, custom models, lighting studio |
+| **Brushes** | 104 brushes, 40 decoration brushes, 3 erasers, Brush Studio, dual tips, custom tips from an image or the canvas, QuickShape. Import from Photoshop, Clip Studio, Krita, Procreate, MyPaint and Moko |
+| **Color** | Pigment mixing, impasto, color wheel, 3D color sphere, OKLCH disc, color sets |
+| **Editing** | Vector layers with lines you can reshape after drawing, adjustment layers, border effect, filters with live preview, Liquify, Puppet Warp, Mesh and Cage transforms, gap-closing fill |
+| **Comics** | Multi-page projects, reading mode, spreads, print guides, page numbers, panels, vertical text, screentones, perspective rulers, layer and symmetry rulers |
+| **3D** | Poseable figures, hands and heads, painting on models with your own brushes, 3D strokes for hair and folds, face and body sliders, skeleton view, hand scanner for your camera, custom models posed by every joint, poses from files, ink outline, camera with perspective control, lighting studio |
 | **Animation** | Tracks, onion skin, motion keys, symbols, camera, sound, motion blur |
 | **Collaboration** | Shared canvas by room code, live strokes, chat, roles, layer locking |
 | **Clip Studio** | Import of brushes, fonts, `.clip` files and `.cmc` projects, saving raster layers back to `.clip` |
-| **Workspace** | Themes, layout presets, remappable shortcuts, Photoshop, Clip Studio and Krita key presets, time-lapse |
+| **Other programs** | Layered files of Krita, Procreate, PaintTool SAI, GIMP and Photoshop, with a list of what could not be carried over |
+| **Workspace** | Three interface designs, icon packs, themes, layout presets, remappable shortcuts, Photoshop, Clip Studio and Krita key presets, time-lapse |
 
 Interface languages: English, Japanese, Spanish.
 
@@ -63,13 +63,14 @@ Interface languages: English, Japanese, Spanish.
 
 | | |
 | --- | --- |
-| Open | `.ink` `.psd` `.psb` `.clip` `.csp` `.lip` `.cmc` `.png` `.jpg` `.webp` `.gif` `.bmp` `.svg` |
+| Open | `.ink` `.psd` `.psb` `.clip` `.csp` `.lip` `.cmc` `.kra` `.krz` `.ora` `.procreate` `.sai` `.sai2` `.xcf` `.png` `.jpg` `.webp` `.gif` `.bmp` `.svg` `.tif` `.heic` `.avif` |
 | Save | `.ink` `.psd` `.psb` `.clip` (raster layers of an opened file) `.png` `.jpg` `.webp` |
 | Comic export | `.png` `.jpg` `.cbz` `.pdf` |
 | Animation export | `.gif` `.apng` `.webm` `.mp4` `.mov` PNG sequence |
-| Brushes | `.inkb` `.sut` `.sutg` |
-| Palettes | `.cls` `.png` |
-| 3D models | `.glb` `.gltf` `.obj` |
+| Brushes | `.inkb` `.sut` `.sutg` `.abr` `.kpp` `.bundle` `.gbr` `.gih` `.brush` `.brushset` `.mokobrushes` `.myb` `.tpl` |
+| Palettes | `.cls` `.png` `.swatches` `.aco` `.ase` `.gpl` `.kpl` `.act` |
+| 3D models | `.glb` `.gltf` `.obj` `.fbx` |
+| 3D poses | `.bvh` `.jsmp` |
 | Fonts | `.ttf` `.otf` `.ttc` `.otc` |
 
 ## Building
@@ -77,6 +78,8 @@ Interface languages: English, Japanese, Spanish.
 Rust engine on `wgpu` ([`crates/ink-engine`](./crates/ink-engine)), React and TypeScript interface, Tauri v2.
 
 Requires [Node.js 22+](https://nodejs.org/), [Rust stable](https://www.rust-lang.org/tools/install) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+
+On Windows the build also needs `dxcompiler.dll` 1.8.2505 or newer. It is taken from the Windows SDK. If yours is older, download a [DirectX Shader Compiler release](https://github.com/microsoft/DirectXShaderCompiler/releases) and set `INK_DXC_DIR` to its `bin\x64` folder.
 
 ```bash
 npm install
@@ -101,9 +104,22 @@ sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf pk
 
 ## License
 
-[GPL-3.0](./LICENSE). Copyright (c) 2026 Sora. Network use is described in [PRIVACY.md](./PRIVACY.md).
+[GPL-3.0](./LICENSE). Copyright (c) 2026 Sora. Network use is described in [PRIVACY.md](./PRIVACY.md), signing of the Windows files in the [code signing policy](./CODE_SIGNING.md).
 
 3D models:
 
 - Mannequin, hands and heads: [MakeHuman](https://github.com/makehumancommunity/makehuman) base mesh and targets, [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
 - Skeleton: [BodyParts3D](https://dbarchive.biosciencedbc.jp/en/bodyparts3d/desc.html), © The Database Center for Life Science licensed under [CC Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/). Changes: simplified, reshaped to fit the mannequin and attached to its joints.
+
+Shader compiler (Windows):
+
+- [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) by Microsoft, [University of Illinois/NCSA Open Source License](https://github.com/microsoft/DirectXShaderCompiler/blob/main/LICENSE.TXT).
+
+Files of other programs:
+
+- [libmypaint](https://github.com/mypaint/libmypaint) by Martin Renold and contributors, ISC License. Changes: ported to Rust. It paints imported MyPaint brushes.
+- [libsai](https://github.com/Wunkolo/libsai) by Wunkolo, MIT License. The structure of PaintTool SAI files comes from it.
+
+Hand scanner:
+
+- [MediaPipe](https://github.com/google-ai-edge/mediapipe) and its Hand Landmarker model by Google, [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Changes: the usage reports to Google are removed. It finds the points of your hand in the camera picture, on your computer, and generates nothing. The license texts come with the app in `licenses/mediapipe`.
