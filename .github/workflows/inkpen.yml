@@ -1,0 +1,70 @@
+name: InkPen Lab
+
+# Builds tools/ink-pen and runs its QA (including the colour-shift
+# regression check) whenever the adapter or the engine it links changes.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/ink-pen/**'
+      - 'crates/ink-engine/**'
+      - '.github/workflows/inkpen.yml'
+  pull_request:
+    paths:
+      - 'tools/ink-pen/**'
+      - 'crates/ink-engine/**'
+      - '.github/workflows/inkpen.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  inkpen:
+    name: ink-pen QA (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'tools/ink-pen -> target'
+
+      - name: Build ink-pen (release)
+        run: cargo build --release --locked --manifest-path tools/ink-pen/Cargo.toml -j 2
+
+      - name: Run QA
+        shell: bash
+        run: |
+          set -euo pipefail
+          B=$PWD/tools/ink-pen/target/release/ink-pen
+          W=tools/ink-pen/inkpen_mcp.py
+          T=$(mktemp -d)
+          python3 tools/ink-pen/qa/test_mcp.py "$B" "$W" "$T/a"
+          python3 tools/ink-pen/qa/test_batch.py "$B" "$W" "$T/b"
+          python3 tools/ink-pen/qa/test_batch_fault.py "$W"
+          python3 tools/ink-pen/qa/test_utf8.py "$B" "$W" "$T/c"
+          python3 tools/ink-pen/qa/test_taper.py "$B"
+          python3 tools/ink-pen/qa/check_colour.py "$B"
+
+      - name: Sample drawings reproduce byte-identically
+        shell: bash
+        run: |
+          set -euo pipefail
+          B=$PWD/tools/ink-pen/target/release/ink-pen
+          T=$(mktemp -d)
+          "$B" "$T/cat" < tools/ink-pen/sample/mug-cat.jsonl
+          "$B" "$T/train" tools/ink-pen/sample/night-train.jsonl
+          cmp "$T/cat/Mug-Cat.png" tools/ink-pen/examples/Mug-Cat.png
+          cmp "$T/train/03-night-train.png" tools/ink-pen/examples/03-night-train.png
