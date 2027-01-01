@@ -4,6 +4,7 @@ use ink_engine::io::{encode_rgba8_to_png, serialize_ink_document};
 use ink_engine::{
     CameraState, CanvasColorMode, CanvasDimensions, EngineCommand, EngineConfig, EngineEvent,
     EngineHandle, FlattenOptions, GpuInitPreferences, InputProducers, LayerNodeMeta,
+    MemoryBudgetConfig,
     NativeBrushConfig, NativeInputSample, RectI32, SurfaceTarget, ViewportRect,
 };
 use serde::Deserialize;
@@ -31,6 +32,11 @@ enum C {
         tool: String,
         #[serde(default = "one")]
         opacity: f32,
+        /// Natural pen taper at stroke ends (default). `false` keeps the
+        /// full width to the ends, for uniform lines and dots; note the
+        /// width at pressure 0 also grows (about 16px at size 60, vs 6px).
+        #[serde(default = "yes")]
+        taper: bool,
     },
     Stroke {
         points: Vec<[f32; 3]>,
@@ -70,6 +76,9 @@ fn pen() -> String {
 fn one() -> f32 {
     1.
 }
+fn yes() -> bool {
+    true
+}
 fn reject() -> String {
     "reject".into()
 }
@@ -80,6 +89,7 @@ const CAPABILITIES: &[&str] = &[
     "stroke.committed",
     "stroke.bounds-clamp",
     "stroke.outcome",
+    "brush.taper",
     "preview.max_dim",
     "preview.region",
     "status.protocol",
@@ -124,6 +134,7 @@ struct S {
     t: f64,
     num: usize,
     serial: usize,
+    stroke_token: u32,
     broken: bool,
     /// Canvas revision: bumped by every state-changing op (committed
     /// stroke, layer create/select, undo). Preview reports the revision
@@ -155,6 +166,12 @@ impl S {
             EngineConfig {
                 doc_width: w,
                 doc_height: y,
+                // Engine clamps history to 10..=200; take the maximum so
+                // long drawings stay undoable (layer creation counts too).
+                memory_budget: MemoryBudgetConfig {
+                    max_history_steps: 200,
+                    ..Default::default()
+                },
                 gpu_preferences: GpuInitPreferences {
                     force_cpu_renderer: true,
                     ..Default::default()
@@ -200,6 +217,7 @@ impl S {
             t: ink_engine::clock::now_ms(),
             num: 0,
             serial: 0,
+            stroke_token: 0,
             broken: false,
             revision: 0,
             started: Instant::now(),
@@ -209,7 +227,7 @@ impl S {
             clamped_points: 0,
             previews: 0,
         };
-        s.brush("#202533", 5., "pen", 1.)?;
+        s.brush("#202533", 5., "pen", 1., true)?;
         s.h.render_document_flattened(
             None,
             FlattenOptions {
@@ -219,7 +237,7 @@ impl S {
         )?;
         Ok(s)
     }
-    fn brush(&self, c: &str, size: f32, tool: &str, opacity: f32) -> R<()> {
+    fn brush(&self, c: &str, size: f32, tool: &str, opacity: f32, taper: bool) -> R<()> {
         if !(0.5..=256.).contains(&size)
             || !(0.01..=1.).contains(&opacity)
             || !matches!(tool, "pen" | "soft" | "eraser" | "marker")
@@ -235,7 +253,10 @@ impl S {
         b.flow = 1.;
         b.hardness = if tool == "soft" { 0.12 } else { 1. };
         b.use_pressure = tool != "marker"; // Constant-width round nib for architectural fills.
-        b.min_size_factor = 0.08;
+        // <=0.25 enables the engine's natural taper (pen/soft ends and
+        // dots shrink far below `size`); 0.26 disables it. Default keeps
+        // the historical 0.08 so old command logs reproduce identically.
+        b.min_size_factor = if taper { 0.08 } else { 0.26 };
         b.spacing = 0.10;
         b.pressure_smoothing = 0.;
         b.stabilization = 0.;
@@ -290,6 +311,8 @@ impl S {
         };
         self.clamped_points += clamped as u64;
         self.t = self.t.max(ink_engine::clock::now_ms());
+        self.stroke_token = self.stroke_token % 1_000_000 + 1;
+        let token = self.stroke_token as f32 * 1e-7;
         let mut samples = Vec::new();
         for (i, &[x, y, p]) in pts.iter().chain(pts.last()).enumerate() {
             let up = i == pts.len();
@@ -297,7 +320,7 @@ impl S {
             samples.push(NativeInputSample {
                 phys_x: x,
                 phys_y: y,
-                pressure: if up { 0. } else { p },
+                pressure: if up { token } else { p },
                 tilt_x: 0.,
                 tilt_y: 0.,
                 twist: 0.,
@@ -318,13 +341,10 @@ impl S {
             self.broken = true;
             return Err("input queue filled; restart session".into());
         }
-        // Completion signals, in queue order: a history-changing stroke emits
-        // StrokeCommitted (or HistoryChanged) while the pen-up sample is
-        // processed, before the throttled PointerStat for that pen-up is
-        // flushed. So a PointerStat reporting pressure 0 at the pen-up point
-        // with no commit event ahead of it means the stroke changed nothing.
-        let [lx, ly, _] = *pts.last().unwrap();
-        let d = Instant::now() + Duration::from_secs(5);
+        // The pen-up sample carries a token unique to this stroke. Its
+        // PointerStat is emitted after any commit event of the same stroke,
+        // so seeing the token first means the stroke changed nothing.
+        let d = Instant::now() + Duration::from_secs(120);
         while Instant::now() < d {
             match self.h.events().recv_timeout(Duration::from_millis(15)) {
                 Ok(EngineEvent::StrokeCommitted { .. } | EngineEvent::HistoryChanged { .. }) => {
@@ -332,34 +352,7 @@ impl S {
                     self.revision += 1;
                     return Ok(("committed", clamped));
                 }
-                Ok(EngineEvent::PointerStat {
-                    doc_x: Some(x),
-                    doc_y: Some(y),
-                    pressure,
-                }) if pressure == 0.
-                    && (x as f32 - lx).abs() <= 1.
-                    && (y as f32 - ly).abs() <= 1. =>
-                {
-                    // Settle briefly in case a commit was deferred past the
-                    // pen-up telemetry, then accept the stroke as a no-op.
-                    let settle = Instant::now() + Duration::from_millis(50);
-                    while Instant::now() < settle {
-                        match self.h.events().recv_timeout(Duration::from_millis(10)) {
-                            Ok(
-                                EngineEvent::StrokeCommitted { .. }
-                                | EngineEvent::HistoryChanged { .. },
-                            ) => {
-                                self.num += 1;
-                                self.revision += 1;
-                                return Ok(("committed", clamped));
-                            }
-                            Ok(EngineEvent::EngineCrashed { message }) => {
-                                self.broken = true;
-                                return Err(format!("engine crashed: {message}"));
-                            }
-                            _ => {}
-                        }
-                    }
+                Ok(EngineEvent::PointerStat { pressure, .. }) if pressure == token => {
                     self.strokes_noop += 1;
                     return Ok(("noop", clamped));
                 }
@@ -373,7 +366,7 @@ impl S {
         // No commit and no pen-up telemetry within the deadline. The stroke
         // may still land late, but the drawing must stay reachable: warn and
         // carry on instead of bricking the session.
-        eprintln!("warning: stroke not confirmed within 5 seconds; outcome unknown");
+        eprintln!("warning: stroke not confirmed within 120 seconds; outcome unknown");
         self.strokes_unknown += 1;
         Ok(("unknown", clamped))
     }
@@ -399,7 +392,8 @@ impl S {
                 size,
                 tool,
                 opacity,
-            } => self.brush(&color, size, &tool, opacity)?,
+                taper,
+            } => self.brush(&color, size, &tool, opacity, taper)?,
             C::Stroke { points, bounds } => {
                 let (outcome, clamped) = self.stroke(&points, &bounds)?;
                 return Ok(json!({
@@ -452,9 +446,15 @@ impl S {
                     return Err("nothing to undo".into());
                 }
                 d.undo();
+                // Undo can move the active layer (e.g. undoing a layer
+                // creation); report where drawing will land now.
+                let active_layer = d.active_layer().map(|l| l.meta.name.clone());
+                let can_undo = d.history.snapshot().can_undo;
                 drop(m);
                 self.revision += 1;
                 self.h.send_command(EngineCommand::SyncActiveDocument);
+                return Ok(json!({"active_layer": active_layer,
+                    "can_undo": can_undo, "revision": self.revision}));
             }
             C::Preview {
                 name,
@@ -522,20 +522,24 @@ impl S {
 }
 fn run() -> R<bool> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if args.len() != 1 || args[0] == "--help" || args[0] == "-h" {
-        eprintln!("Usage: ink-pen OUTPUT_DIRECTORY < strokes.jsonl. Commands: new, brush, stroke, layer, undo, status, preview, save.");
+    if !(1..=2).contains(&args.len()) || args[0] == "--help" || args[0] == "-h" {
+        eprintln!("Usage: ink-pen OUTPUT_DIRECTORY [COMMANDS.jsonl]  (commands read from stdin when no file is given; the file form works in PowerShell, which has no '<' redirection). Commands: new, brush, stroke, layer, undo, status, preview, save.");
         return Ok(args.len() == 1);
     }
     let root = PathBuf::from(&args[0]);
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let (mut session, mut ok) = (None::<S>, true);
-    let stdin = io::stdin();
-    let mut rd = stdin.lock();
+    let mut rd: Box<dyn BufRead> = match args.get(1) {
+        Some(path) => Box::new(io::BufReader::new(
+            fs::File::open(path).map_err(|e| e.to_string())?,
+        )),
+        None => Box::new(io::BufReader::new(io::stdin())),
+    };
     let mut wr = io::stdout().lock();
     let mut line = Vec::new();
     loop {
         line.clear();
-        let n = (&mut rd)
+        let n = (&mut *rd)
             .take(262145)
             .read_until(b'\n', &mut line)
             .map_err(|e| e.to_string())?;
@@ -543,7 +547,22 @@ fn run() -> R<bool> {
             break;
         }
         if n > 262144 {
-            return Err("command line exceeds 256 KiB".into());
+            // Skip the rest of the line and keep the drawing alive.
+            while line.last() != Some(&b'\n') {
+                line.clear();
+                let more = (&mut *rd)
+                    .take(262144)
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| e.to_string())?;
+                if more == 0 {
+                    break;
+                }
+            }
+            ok = false;
+            writeln!(wr, "{}", json!({"ok":false,"error":"command line exceeds 256 KiB"}))
+                .and_then(|_| wr.flush())
+                .map_err(|e| e.to_string())?;
+            continue;
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;

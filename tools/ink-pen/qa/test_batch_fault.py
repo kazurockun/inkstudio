@@ -21,7 +21,7 @@ for line in sys.stdin:
 '''
 with tempfile.TemporaryDirectory() as d:
     fake = Path(d) / 'fake_engine.py'
-    fake.write_text(FAKE); fake.chmod(0o755)
+    fake.write_text(FAKE)  # wrapper launches .py engines via Python (Windows-safe)
     p = subprocess.Popen([sys.executable, wrap, str(fake), d], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, encoding='utf-8')
     i = 0

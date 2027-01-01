@@ -12,7 +12,7 @@ unknown; never resend the whole batch (that would double-draw).
 import base64, json, math, re, subprocess, sys, threading, uuid
 from pathlib import Path
 
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 BATCH_MAX_COMMANDS = 512
 BATCH_MAX_POINTS = 32768
 BATCH_OPS = ('brush', 'stroke', 'layer', 'undo')  # whitelist; no new/preview/save/batch
@@ -28,8 +28,11 @@ tools = {
                    {'width': {'type': 'integer', 'minimum': 16, 'maximum': 2048},
                     'height': {'type': 'integer', 'minimum': 16, 'maximum': 2048}, 'background': str_},
                    ['width', 'height']),
-    'ink_brush': sch('Select a brush; #RRGGBB, width in pixels, tool=pen/soft/eraser/marker.',
-                     dict(color=str_, size=num, tool={'enum': ['pen', 'soft', 'eraser', 'marker'], 'type': 'string'}, opacity=num),
+    'ink_brush': sch('Select a brush; #RRGGBB, width in pixels, tool=pen/soft/eraser/marker. pen/soft taper naturally at '
+                      'stroke ends (ends and dots end up far thinner than size); for uniform lines or dots use tool=marker or '
+                      'taper=false (full width to the ends; width at pressure 0 also grows, about 16px at size 60 vs 6px).',
+                     dict(color=str_, size=num, tool={'enum': ['pen', 'soft', 'eraser', 'marker'], 'type': 'string'}, opacity=num,
+                          taper={'type': 'boolean'}),
                      ['color', 'size']),
     'ink_stroke': sch('Draw one freehand line (or one point) using [x,y,pressure] samples; pressure is 0..1 and positions in document pixels. '
                       'bounds="reject" (default) rejects the whole stroke if any sample is outside the canvas; bounds="clamp" pulls finite '
@@ -48,7 +51,8 @@ tools = {
                                    'items': {'type': 'object'}}},
                      ['commands']),
     'ink_layer': sch('Create or select a named paint layer. New layers go on top.', {'name': str_}, ['name']),
-    'ink_undo': sch('Reverse the most recent native drawing/layer edit.', {}),
+    'ink_undo': sch('Reverse the most recent native drawing/layer edit. History keeps the most recent 200 entries (layer creation '
+                    'counts as a step, so about 199 edits are undoable in practice). Result reports active_layer (undo can move it), can_undo and revision.', {}),
     'ink_status': sch('Canvas dimensions, layers, commit counter, revision, protocol compat/capabilities and metrics '
                       '(command/stroke counts, clamped points, previews, uptime, peak RSS).', {}),
     'ink_preview': sch('Save a PNG and return the actual canvas as an image for visual feedback. No image generation. '
@@ -87,8 +91,10 @@ def validate_batch(commands, canvas):
             bad(f'op {op!r} not allowed in batch (allowed: {", ".join(BATCH_OPS)})')
         keys = set(c) - {'op'}
         if op == 'brush':
-            if not {'color', 'size'} <= keys <= {'color', 'size', 'tool', 'opacity'}:
-                bad('brush needs color+size, optional tool/opacity only')
+            if not {'color', 'size'} <= keys <= {'color', 'size', 'tool', 'opacity', 'taper'}:
+                bad('brush needs color+size, optional tool/opacity/taper only')
+            if 'taper' in c and not isinstance(c['taper'], bool):
+                bad('taper must be true or false')
             if not isinstance(c['color'], str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', c['color']):
                 bad('color must be #RRGGBB')
             if not _finite(c['size']) or not 0.5 <= c['size'] <= 256:
@@ -136,11 +142,15 @@ def rpc(id, result=None, error=None):
     print(json.dumps(msg, ensure_ascii=False, separators=(',', ':')), flush=True)
 
 def main():
+    sys.stdout.reconfigure(encoding='utf-8', newline='\n')
     if len(sys.argv) != 3:
         sys.exit('Usage: python3 inkpen_mcp.py ABSOLUTE_INK_PEN_BINARY PRIVATE_OUTPUT_DIRECTORY')
     exe, root = Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen([str(exe), str(root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    # A .py engine path is launched through this Python, so QA fakes work
+    # on Windows too (where .py files are not directly executable).
+    engine_cmd = [sys.executable, str(exe), str(root)] if exe.suffix == '.py' else [str(exe), str(root)]
+    proc = subprocess.Popen(engine_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             encoding='utf8', bufsize=1)
     lock = threading.Lock()  # one command/batch at a time against the engine
     canvas = None
@@ -233,6 +243,8 @@ def main():
                                                'text': json.dumps(payload, ensure_ascii=False)}],
                                  'isError': is_error})
                         continue
+                    if op == 'stroke' and not (isinstance(inp.get('points'), list) and 1 <= len(inp['points']) <= 2048):
+                        raise ValueError('points must be a list of 1..2048 samples')
                     cmd = {**inp, 'op': op}
                     if op in ('preview', 'save') and 'name' not in cmd:
                         cmd['name'] = op + '-' + uuid.uuid4().hex + ('.png' if op == 'preview' else '.ink')

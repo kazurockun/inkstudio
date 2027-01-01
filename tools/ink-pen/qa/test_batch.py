@@ -35,7 +35,8 @@ assert r['done'] == 0 and r['phase'] == 'prevalidate', r
 
 st = jtool('new', width=320, height=200)
 assert st['protocol']['compat'] == 1 and 'preview.region' in st['protocol']['capabilities'], st
-assert st['revision'] == 0 and st['metrics']['peak_rss_kib'] > 0, st
+# peak_rss_kib is Linux-only (/proc); None elsewhere (e.g. Windows)
+assert st['revision'] == 0 and (st['metrics']['peak_rss_kib'] is None or st['metrics']['peak_rss_kib'] > 0), st
 
 # prevalidation: one bad command rejects the whole batch, nothing drawn
 r = jtool('batch', True, commands=[
@@ -98,6 +99,21 @@ jtool('layer', name='empty')
 r = jtool('stroke', points=[[160, 100, 1]])
 assert r['outcome'] == 'noop' and r['committed'] is False and r['changed'] is False, r
 assert jtool('status')['metrics']['strokes_noop'] >= 1
+
+# oversized single stroke is refused by the wrapper, session stays alive
+tool('stroke', True, points=[[10, 10, 1]] * 12000)
+jtool('save', name='after-oversize.ink')
+
+# batch brush accepts taper, rejects non-boolean taper pre-execution
+r = jtool('batch', True, commands=[{'op': 'brush', 'color': '#112233', 'size': 10, 'taper': 'no'}])
+assert r['done'] == 0 and r['phase'] == 'prevalidate', r
+r = jtool('batch', commands=[{'op': 'brush', 'color': '#112233', 'size': 10, 'taper': False}])
+assert r['done'] == 1, r
+
+# undo reports the active layer it lands on (undoing a layer creation)
+jtool('layer', name='undo-check')
+r = jtool('undo')
+assert r['active_layer'] == 'empty' and r['revision'] == jtool('status')['revision'], r
 
 p.stdin.close(); assert p.wait(timeout=8) == 0
 print('MCP batch/preview/clamp/status protocol+metrics: PASS')
